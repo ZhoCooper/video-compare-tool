@@ -1,0 +1,1788 @@
+# -*- coding: utf-8 -*-
+"""
+图片序列 / 视频 -> 视频成片 + 上下对比视频 + 顺序拼接 工具
+依赖：Python 标准库(tkinter) + 外部 ffmpeg/ffprobe
+
+「上下对比」页：下轨素材单一入口，两种来源二选一：
+  1. 视频文件：现成视频（mp4/mkv/...）直接作为对比片下半部分；
+  2. 图片文件夹：编号帧序列串成画面，作为对比片下半部分。
+
+「顺序拼接」页：把多个视频 / 图片序列按列表顺序首尾相接成一条成片，
+参数一致时无损直拼，不一致时先统一规格再拼。
+"""
+import os
+import re
+import sys
+import shutil
+import tempfile
+import threading
+import subprocess
+import queue
+import json
+
+# Windows 下子进程不弹控制台黑窗（后台静默运行）
+_NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+import glob
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+APP_TITLE = "视频合成 · 上下对比 / 顺序拼接 工具"
+VIDEO_EXTS = (".mp4", ".mkv", ".avi", ".mov", ".flv", ".wmv", ".ts")
+IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tiff")
+
+# 默认 ffmpeg 候选路径
+FFMPEG_CANDIDATES = [
+    r"<local-tool-path>",
+    r"<local-tool-path>",
+    r"<local-tool-path>",
+]
+
+
+def resource_base_dir():
+    """PyInstaller 打包后内置资源在 sys._MEIPASS；源码运行时为脚本目录。"""
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass and os.path.exists(meipass):
+        return meipass
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def find_ffmpeg(manual=""):
+    if manual and os.path.exists(manual):
+        return manual
+    # 1. 打包内置目录
+    builtin = os.path.join(resource_base_dir(), "ffmpeg.exe")
+    if os.path.exists(builtin):
+        return builtin
+    # 2. exe 同目录（绿色外置）
+    ext_ff = os.path.join(os.path.dirname(sys.executable), "ffmpeg.exe")
+    if os.path.exists(ext_ff):
+        return ext_ff
+    # 3. 本机候选路径
+    for c in FFMPEG_CANDIDATES:
+        if os.path.exists(c):
+            return c
+    # 4. PATH 中查找
+    import shutil
+    p = shutil.which("ffmpeg")
+    if p:
+        return p
+    return ""
+
+
+def fps_rate(fps):
+    """帧率 → ffmpeg 认的串（24 / 24000/1001）。
+
+    23.976、29.97 这类 NTSC 帧率必须用分数串，写成 23.976 时间轴会慢慢漂。
+    """
+    f = float(fps or 0)
+    if f <= 0:
+        return "24"
+    for num, den in ((24000, 1001), (30000, 1001), (48000, 1001),
+                     (60000, 1001), (120000, 1001)):
+        if abs(f - num / den) <= 0.01:
+            return f"{num}/{den}"
+    if abs(f - round(f)) < 1e-6:
+        return str(int(round(f)))
+    return f"{f:.3f}".rstrip("0").rstrip(".")
+
+
+def ffmpeg_frac(frac):
+    """探测到的分数帧率 → ffmpeg 串（'24/1' → '24'，'24000/1001' 原样保留）"""
+    s = str(frac or "").strip()
+    if not s:
+        return ""
+    if "/" in s:
+        a, b = s.split("/", 1)
+        try:
+            af, bf = float(a), float(b)
+        except Exception:
+            return ""
+        if bf <= 0:
+            return ""
+        if abs(af / bf - round(af / bf)) < 1e-4:
+            return str(int(round(af / bf)))
+        return f"{int(round(af))}/{int(round(bf))}"
+    return fps_rate(s)
+
+
+def frac_value(frac):
+    """'24000/1001' / '24/1' / '24' → 浮点帧率"""
+    try:
+        s = str(frac).strip()
+        if "/" in s:
+            a, b = s.split("/", 1)
+            return float(a) / float(b) if float(b) else 0.0
+        return float(s)
+    except Exception:
+        return 0.0
+
+
+def frac_str(frac):
+    """分数帧率串 → 界面上显示的帧率（24000/1001 → 23.976，24/1 → 24）"""
+    v = frac_value(frac)
+    if v <= 0:
+        return ""
+    if abs(v - round(v)) < 1e-4:
+        return str(int(round(v)))
+    return f"{v:.3f}".rstrip("0").rstrip(".")
+
+
+def fps_from_probe(info):
+    """从探测结果里取原片真实帧率串，优先用原始分数（24/1、24000/1001），
+    不要用四舍五入后的浮点，否则 23.976 会变成 24 而慢慢漂。"""
+    frac = (info or {}).get("fps_frac") or ""
+    if frac and frac_value(frac) > 0:
+        return frac
+    v = (info or {}).get("fps") or 0
+    return fps_rate(v) if v else ""
+
+
+def ffprobe_json(ffprobe, path):
+    """用 ffprobe 读取媒体信息，返回 dict"""
+    if not ffprobe or not os.path.exists(ffprobe):
+        return {}
+    if not path or not os.path.exists(path):
+        return {}
+    cmd = [
+        ffprobe, "-v", "error", "-show_streams", "-show_format",
+        "-of", "json", path
+    ]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                             creationflags=_NO_WIN)
+        data = json.loads(out.stdout or "{}")
+    except Exception:
+        return {}
+    info = {"width": 0, "height": 0, "fps": 0.0, "fps_frac": "",
+            "nb_frames": 0, "has_audio": False,
+            "vcodec": "", "pix_fmt": "", "sar": "", "duration": 0.0,
+            "acodec": "", "ar": 0, "ac": 0}
+    for s in data.get("streams", []):
+        if s.get("codec_type") == "video":
+            info["width"] = int(s.get("width") or 0)
+            info["height"] = int(s.get("height") or 0)
+            for key in ("r_frame_rate", "avg_frame_rate"):
+                fr = s.get(key, "0/0") or "0/0"
+                v = frac_value(fr)
+                if v > 0:
+                    info["fps"] = round(v, 3)
+                    info["fps_frac"] = fr
+                    break
+            info["nb_frames"] = int(s.get("nb_frames") or 0)
+            # 顺序拼接要用到的编码侧信息（判断能否直接无损拼）
+            info["vcodec"] = s.get("codec_name") or ""
+            info["pix_fmt"] = s.get("pix_fmt") or ""
+            sar = s.get("sample_aspect_ratio") or ""
+            info["sar"] = "" if sar in ("0:1", "N/A") else sar
+            try:
+                if s.get("duration"):
+                    info["duration"] = float(s.get("duration"))
+            except Exception:
+                pass
+        elif s.get("codec_type") == "audio":
+            info["has_audio"] = True
+            info["acodec"] = s.get("codec_name") or ""
+            info["ar"] = int(s.get("sample_rate") or 0)
+            info["ac"] = int(s.get("channels") or 0)
+    if not info["duration"]:
+        try:
+            info["duration"] = float((data.get("format") or {}).get("duration") or 0)
+        except Exception:
+            pass
+    return info
+
+
+def scan_image_sequence(img_dir):
+    """扫描图片目录，识别编号序列。
+    返回 dict: prefix, ext, digits, start, count, pattern, first, skipped, error
+    编号位数按文件名里原始数字串的长度计算（不能转 int 后再取长度，
+    否则 0001 的前导零会丢，被误判成 1 位/3 位，导致 ffmpeg 找不到帧）。
+    目录里混有不同前缀 / 后缀时，取文件数最多的那一组作为主序列。
+    """
+    if not img_dir or not os.path.isdir(img_dir):
+        return {"error": "图片文件夹无效"}
+    files = [f for f in os.listdir(img_dir) if f.lower().endswith(IMG_EXTS)]
+    if not files:
+        return {"error": "文件夹内没有图片"}
+    pat = re.compile(r"^(.*?)(\d+)(\.\w+)$")
+    groups = {}  # (prefix, ext) -> [(num:int, num_str:str, fname), ...]
+    unmatched = 0
+    for f in files:
+        m = pat.match(f)
+        if m:
+            prefix, num_str, ext = m.group(1), m.group(2), m.group(3).lower()
+            groups.setdefault((prefix, ext), []).append((int(num_str), num_str, f))
+        else:
+            unmatched += 1
+    if not groups:
+        return {"error": "图片文件名缺少编号，无法识别序列"}
+    # 取文件数最多的一组；并列时按键排序取第一个，保证结果稳定
+    best_key = max(groups.keys(), key=lambda k: (len(groups[k]), k))
+    prefix, ext = best_key
+    members = groups[best_key]
+    members.sort(key=lambda x: x[0])
+    nums = [x[0] for x in members]
+    widths = [len(x[1]) for x in members]
+    # 位数取该组数字串长度的众数（等宽编号场景即其实际宽度）
+    digits = max(set(widths), key=widths.count)
+    start = nums[0]
+    count = len(members)
+    pattern = os.path.join(img_dir, f"{prefix}%0{digits}d{ext}")
+    skipped = unmatched + sum(len(v) for k, v in groups.items() if k != (prefix, ext))
+    return {
+        "prefix": prefix, "ext": ext, "digits": digits,
+        "start": start, "count": count, "pattern": pattern,
+        "first": os.path.join(img_dir, members[0][2]), "skipped": skipped, "error": None
+    }
+
+
+def natkey(s):
+    """自然排序键：数字段按数值比，超女2 排在 超女10 前面。"""
+    key = []
+    for part in re.split(r"(\d+)", (s or "").lower()):
+        if part.isdigit():
+            key.append((1, int(part), ""))
+        elif part:
+            key.append((0, 0, part))
+    return key
+
+
+def hms(sec):
+    """秒 → 2:03.4 / 1:02:03 这样的时长文本。"""
+    sec = max(0.0, float(sec or 0))
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = sec % 60
+    if h:
+        return f"{h}:{m:02d}:{s:04.1f}"
+    return f"{m}:{s:04.1f}"
+
+
+def concat_escape(path):
+    """concat 清单里的路径：统一正斜杠，单引号按 ffmpeg 规矩转义。"""
+    p = os.path.abspath(path).replace("\\", "/")
+    return p.replace("'", "'\\''")
+
+
+def clip_join_key(info):
+    """把片段的编码参数压成可比较的键：键完全相同才能不重编码直接拼。"""
+    info = info or {}
+    has_a = bool(info.get("has_audio"))
+    return (
+        info.get("vcodec"), info.get("width"), info.get("height"),
+        info.get("pix_fmt"),
+        ffmpeg_frac(info.get("fps_frac") or "") or fps_rate(info.get("fps")),
+        info.get("sar") or "1:1",
+        has_a,
+        info.get("acodec") if has_a else "",
+        info.get("ar") if has_a else 0,
+        info.get("ac") if has_a else 0,
+    )
+
+
+# ---------------- 编码器：CPU(x264) / 显卡(NVENC) ----------------
+ENC_MODES = ["自动（有显卡用显卡）", "CPU（兼容最好）", "显卡（NVENC）"]
+ENC_LABEL = {"x264": "CPU libx264", "nvenc": "显卡 NVENC"}
+
+
+def detect_nvenc(ff, timeout=25):
+    """真编一帧试试，光看 -encoders 列表不作数。
+
+    笔记本双显卡（独显省电休眠 / 被其他程序占用）时 h264_nvenc 会在打开编码器
+    那一步报错，列表里照样列得出来，所以必须实际编一帧确认。
+    """
+    if not ff or not os.path.exists(ff):
+        return False, "找不到 ffmpeg"
+    try:
+        p = subprocess.run(
+            [ff, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+             "-i", "color=c=black:s=320x240:r=24:d=0.2",
+             "-frames:v", "1", "-c:v", "h264_nvenc", "-pix_fmt", "yuv420p",
+             "-f", "null", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=timeout, creationflags=_NO_WIN)
+        if p.returncode == 0:
+            return True, ""
+        txt = (p.stdout or b"").decode("utf-8", "replace").strip()
+        lines = [l for l in txt.splitlines() if l.strip()]
+        return False, (lines[-1] if lines else f"ffmpeg 退出码 {p.returncode}")
+    except Exception as e:
+        return False, str(e)
+
+
+def venc_args(enc, crf, fps_s=None):
+    """视频编码参数（含恒定帧率控制）。
+
+    显卡走 NVENC 的恒定 QP 模式。这里不用网上常见的 `-rc vbr -cq N -b:v 0`：
+    本机实测（RTX 4060 + ffmpeg 6.1.1）那个写法 cq 不生效，cq16/19/23 编出来
+    体积和 PSNR 几乎一模一样（20.4MB / 28.5dB），画质严重低于同等 CRF 的 x264。
+    换成 `-rc constqp -qp N` 才受控：qp18 = 218MB/41.7dB，x264 crf18 = 198MB/42.4dB，
+    所以 qp 取 crf-1 即与 x264 同档位（体积约 +10%）。
+    """
+    crf = int(crf)
+    if enc == "nvenc":
+        qp = max(1, min(51, crf - 1))
+        args = ["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq",
+                "-rc", "constqp", "-qp", str(qp),
+                "-pix_fmt", "yuv420p"]
+    else:
+        args = ["-c:v", "libx264", "-preset", "medium", "-crf", str(crf),
+                "-pix_fmt", "yuv420p"]
+    if fps_s:
+        args += ["-fps_mode", "cfr", "-r", str(fps_s)]
+    return args
+
+
+def cfg_path():
+    """配置存放位置：%LOCALAPPDATA%\\视频合成工具\\config.json。
+
+    不用 exe 同目录：程序可能被放在只读目录或 U 盘里，写不进去就记不住设置。
+    """
+    base = os.getenv("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "视频合成工具", "config.json")
+
+
+def cfg_load():
+    try:
+        with open(cfg_path(), "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def cfg_save(d):
+    """先写临时文件再原子替换，避免写到一半断电留下坏配置。"""
+    p = cfg_path()
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, p)
+        return True
+    except Exception:
+        return False
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title(APP_TITLE)
+        self.geometry("920x820")
+        self.minsize(860, 700)
+        self.ffmpeg = tk.StringVar()
+        self.ffprobe = tk.StringVar()
+        self.src = tk.StringVar()          # 上轨：原片视频
+        self.bot_video = tk.StringVar()     # 下轨：视频文件（可选）
+        self.imgdir = tk.StringVar()         # 下轨：图片文件夹（可选）
+        self.bot_src = tk.StringVar()        # 下轨统一显示路径
+        self.outdir = tk.StringVar()
+        self.out_file = tk.StringVar()       # 覆盖目标视频文件（可选，与目录二选一）
+        self.outname = tk.StringVar()
+        self.fps = tk.StringVar(value="24")
+        self.follow_fps = tk.BooleanVar(value=True)   # 帧率跟随原片（默认开）
+        self.crf = tk.StringVar(value="18")
+        self.res = tk.StringVar(value="自动（跟随原片）")
+        self.cmp_width = tk.StringVar(value="1920")
+        # 配置（编码器选择 + 各级目录）跨次启动记住
+        self.cfg = cfg_load()
+        self._dlg_dirs = dict(self.cfg.get("dirs") or {})
+        _enc0 = self.cfg.get("enc") if self.cfg.get("enc") in ENC_MODES else ENC_MODES[0]
+        self.enc = tk.StringVar(value=_enc0)   # 编码器（两页共用）
+        self._nvenc_cache = {}                          # ff路径 -> (可用, 原因)
+        self.make_solo = tk.BooleanVar(value=True)
+        self.make_cmp = tk.BooleanVar(value=True)
+        self.make_blend = tk.BooleanVar(value=False)
+
+        # ---- 顺序拼接页 ----
+        self.clips = []                        # [{kind:'video'|'img', path, info, seq, duration}]
+        self.join_outdir = tk.StringVar()
+        self.join_out_file = tk.StringVar()
+        self.join_outname = tk.StringVar()
+        self.join_fps = tk.StringVar(value="24")
+        self.join_follow = tk.BooleanVar(value=True)   # 帧率跟随第一段
+        self.join_crf = tk.StringVar(value="18")
+        self.join_res = tk.StringVar(value="跟随第一段")
+        self.join_fast = tk.BooleanVar(value=True)     # 参数一致时直接无损拼接
+        self.join_keep_tmp = tk.BooleanVar(value=False)
+        self.join_sum = tk.StringVar(value="尚未添加片段")
+        self.join_running = False
+        # 选中片段的取用范围（秒，留空 = 整段）
+        self.join_in = tk.StringVar()
+        self.join_out = tk.StringVar()
+        self.join_clipinfo = tk.StringVar(value="未选中片段")
+        self._drag_iid = ""
+        self._drag_moved = False
+        self._filling_range = False
+
+        self.running = False
+        self._syncing = False
+        self._queue = queue.Queue()
+        self._probe_job = None
+        self._src_info = {}
+
+        self._build_ui()
+        self._locate_ffmpeg()
+        # 下轨输入栏手改后自动判定视频 / 图片目录；输出文件名手改后同步覆盖目标文件名
+        self.bot_src.trace_add("write", lambda *a: self._sync_bot_source())
+        self.outname.trace_add("write", lambda *a: self._sync_outfile_name())
+        # 原片一变就重新读帧率；勾选"跟随原片"时把帧率框锁成只读
+        self.src.trace_add("write", lambda *a: self._schedule_src_probe())
+        self.follow_fps.trace_add("write", lambda *a: self._apply_follow_state())
+        self.join_follow.trace_add("write", lambda *a: self._apply_join_follow())
+        self._refresh_mode()
+        self._join_refresh()
+        self._restore_cfg()
+        self.after(100, self._drain_queue)
+
+    # ---------- 配置记忆 ----------
+    def _save_cfg(self):
+        """把编码器选择与各级目录写进配置文件，下次启动直接沿用。"""
+        self.cfg = {
+            "enc": self.enc.get(),
+            "paths": {
+                "src": self.src.get().strip(),
+                "bot": self.bot_src.get().strip(),
+                "out": self.out_file.get().strip() or self.outdir.get().strip(),
+                "join_out": self.join_out_file.get().strip() or self.join_outdir.get().strip(),
+            },
+            "dirs": self._dlg_dirs,
+        }
+        cfg_save(self.cfg)
+
+    def _restore_cfg(self):
+        """回填上次的原片 / 素材 / 输出位置；路径已不存在就跳过，不拿死路径挡路。"""
+        p = self.cfg.get("paths") or {}
+        restored = []
+        src = (p.get("src") or "").strip()
+        if src and os.path.exists(src):
+            self.src.set(src)
+            restored.append("原片")
+        bot = (p.get("bot") or "").strip()
+        if bot and os.path.exists(bot):
+            self.bot_src.set(bot)
+            restored.append("素材")
+        out = (p.get("out") or "").strip()
+        if out:
+            if os.path.isdir(out):
+                self.outdir.set(out)
+                restored.append("输出目录")
+            elif os.path.isfile(out):
+                self.out_file.set(out)
+                self.outdir.set(out)
+                restored.append("覆盖目标")
+        jo = (p.get("join_out") or "").strip()
+        if jo:
+            if os.path.isdir(jo):
+                self.join_outdir.set(jo)
+                restored.append("拼接输出目录")
+            elif os.path.isfile(jo):
+                self.join_out_file.set(jo)
+                restored.append("拼接覆盖目标")
+        if restored or self.enc.get() != ENC_MODES[0]:
+            self.log_msg(f"[配置] 已沿用上次设置（编码器：{self.enc.get()}"
+                         + (f"；路径：{'、'.join(restored)}" if restored else "") + "）")
+
+    def _dlg_dir(self, key):
+        """文件对话框的起始目录：上次在这个框里选的目录，失效就不用。"""
+        d = (self._dlg_dirs.get(key) or "").strip()
+        return d if d and os.path.isdir(d) else ""
+
+    def _dlg_kw(self, key):
+        d = self._dlg_dir(key)
+        return {"initialdir": d} if d else {}
+
+    def _remember_dir(self, key, p):
+        if not p:
+            return
+        d = p if os.path.isdir(p) else os.path.dirname(p)
+        if d:
+            self._dlg_dirs[key] = d
+            self._save_cfg()
+
+    # ---------- UI ----------
+    def _build_ui(self):
+        root = ttk.Frame(self)
+        root.pack(fill="both", expand=True, padx=10, pady=(10, 6))
+
+        self.nb = ttk.Notebook(root)
+        self.nb.pack(fill="both", expand=True)
+        tab_cmp = ttk.Frame(self.nb)
+        tab_join = ttk.Frame(self.nb)
+        self.nb.add(tab_cmp, text="   上下对比 / 叠片   ")
+        self.nb.add(tab_join, text="   顺序拼接   ")
+        self._build_compare_tab(tab_cmp)
+        self._build_join_tab(tab_join)
+
+        # 日志（两页共用一份）
+        logf = ttk.LabelFrame(root, text="日志")
+        logf.pack(fill="both", expand=True, pady=(6, 0))
+        self.log = tk.Text(logf, height=11, wrap="word", state="disabled", font=("Consolas", 9))
+        self.log.pack(fill="both", expand=True, padx=6, pady=6)
+
+    def _build_compare_tab(self, frm):
+        pad = {"padx": 8, "pady": 5}
+
+        # 上轨：原片视频
+        ttk.Label(frm, text="原片视频：").grid(row=0, column=0, sticky="w", **pad)
+        ttk.Entry(frm, textvariable=self.src).grid(row=0, column=1, sticky="ew", **pad)
+        ttk.Button(frm, text="浏览…", command=self.pick_src).grid(row=0, column=2, **pad)
+
+        # 下轨素材：视频文件 / 图片文件夹 二选一
+        ttk.Label(frm, text="素材：").grid(row=1, column=0, sticky="w", **pad)
+        ttk.Entry(frm, textvariable=self.bot_src).grid(row=1, column=1, sticky="ew", **pad)
+        bot_btns = ttk.Frame(frm)
+        bot_btns.grid(row=1, column=2, **pad)
+        ttk.Button(bot_btns, text="选视频…", command=self.pick_bot_video).pack(side="left", padx=2)
+        ttk.Button(bot_btns, text="选图片…", command=self.pick_imgdir).pack(side="left", padx=2)
+
+        # 输出位置：文件夹 / 覆盖视频文件 二选一
+        ttk.Label(frm, text="输出保存到：").grid(row=2, column=0, sticky="w", **pad)
+        ttk.Entry(frm, textvariable=self.outdir).grid(row=2, column=1, sticky="ew", **pad)
+        out_btns = ttk.Frame(frm)
+        out_btns.grid(row=2, column=2, **pad)
+        ttk.Button(out_btns, text="选文件夹…", command=self.pick_outdir).pack(side="left", padx=2)
+        ttk.Button(out_btns, text="选视频…", command=self.pick_outfile).pack(side="left", padx=2)
+
+        # 输出文件名
+        ttk.Label(frm, text="输出文件名：").grid(row=3, column=0, sticky="w", **pad)
+        ttk.Entry(frm, textvariable=self.outname).grid(row=3, column=1, sticky="ew", **pad)
+        ttk.Label(frm, text="（留空则自动取名）", foreground="gray").grid(row=3, column=2, sticky="w", **pad)
+
+        frm.columnconfigure(1, weight=1)
+
+        # 参数区
+        param = ttk.LabelFrame(frm, text="参数")
+        param.grid(row=4, column=0, columnspan=3, sticky="ew", **pad)
+
+        ttk.Label(param, text="帧率 FPS：").grid(row=0, column=0, sticky="w", padx=6, pady=6)
+        self.fps_entry = ttk.Entry(param, textvariable=self.fps, width=8, state="readonly")
+        self.fps_entry.grid(row=0, column=1, padx=6)
+        ttk.Checkbutton(param, text="跟随原片", variable=self.follow_fps).grid(row=0, column=2, sticky="w")
+        ttk.Label(param, text="画质 CRF：").grid(row=0, column=3, sticky="w", padx=6)
+        ttk.Entry(param, textvariable=self.crf, width=8).grid(row=0, column=4, padx=6)
+
+        ttk.Label(param, text="成片分辨率：").grid(row=1, column=0, sticky="w", padx=6, pady=6)
+        ttk.Combobox(param, textvariable=self.res, width=16, state="readonly",
+                      values=["自动（跟随原片）", "1920×1080", "3840×2160", "保持图片原始分辨率"]
+                      ).grid(row=1, column=1, columnspan=2, sticky="w", padx=6)
+
+        ttk.Label(param, text="对比片宽度：").grid(row=1, column=3, sticky="w", padx=6, pady=6)
+        ttk.Entry(param, textvariable=self.cmp_width, width=8).grid(row=1, column=4, padx=6)
+
+        ttk.Label(param, text="编码器：").grid(row=2, column=0, sticky="w", padx=6, pady=(0, 6))
+        cb = ttk.Combobox(param, textvariable=self.enc, width=16, state="readonly",
+                          values=ENC_MODES)
+        cb.grid(row=2, column=1, columnspan=2, sticky="w", padx=6)
+        cb.bind("<<ComboboxSelected>>", lambda e: self._save_cfg())
+        ttk.Label(param, text="显卡编码快 6~9 倍，体积约 +10%；不可用时自动回退 CPU。",
+                  foreground="gray").grid(row=2, column=3, columnspan=2, sticky="w", padx=6)
+
+        # 选项
+        opt = ttk.Frame(frm)
+        opt.grid(row=5, column=0, columnspan=3, sticky="w", **pad)
+        self.chk_solo = ttk.Checkbutton(opt, text="生成图片合成成片", variable=self.make_solo)
+        self.chk_solo.pack(side="left", padx=6)
+        ttk.Checkbutton(opt, text="生成上下对比视频", variable=self.make_cmp).pack(side="left", padx=6)
+        ttk.Checkbutton(opt, text="生成叠片视频（各 50% 混合）", variable=self.make_blend).pack(side="left", padx=6)
+
+        # 生成按钮
+        self.btn = ttk.Button(frm, text="开 始 生 成", command=self.start)
+        self.btn.grid(row=6, column=0, columnspan=3, sticky="ew", padx=6, pady=10)
+
+    def _build_join_tab(self, frm):
+        """顺序拼接页：把多个视频 / 图片序列按列表顺序首尾相接成一条成片。"""
+        pad = {"padx": 8, "pady": 5}
+        frm.columnconfigure(1, weight=1)
+        frm.rowconfigure(1, weight=1)
+
+        ttk.Label(frm, text="片段（按下面列表顺序，从上到下首尾相接；按住行可以直接拖拽改顺序）：").grid(
+            row=0, column=0, columnspan=2, sticky="w", **pad)
+
+        listf = ttk.Frame(frm)
+        listf.grid(row=1, column=0, columnspan=2, sticky="nsew", **pad)
+        listf.columnconfigure(0, weight=1)
+        cols = ("no", "kind", "file", "dur", "cut", "detail")
+        self.clip_tree = ttk.Treeview(listf, columns=cols, show="headings", height=9,
+                                      selectmode="browse")
+        heads = {"no": ("序", 40), "kind": ("类型", 76), "file": ("文件 / 目录", 300),
+                 "dur": ("时长", 70), "cut": ("取用", 96), "detail": ("规格", 214)}
+        for c, (text, w) in heads.items():
+            self.clip_tree.heading(c, text=text)
+            self.clip_tree.column(c, width=w, anchor="w" if c in ("kind", "file", "detail") else "center",
+                                  stretch=(c == "file"))
+        self.clip_tree.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(listf, orient="vertical", command=self.clip_tree.yview)
+        sb.grid(row=0, column=1, sticky="ns")
+        self.clip_tree.configure(yscrollcommand=sb.set)
+
+        bar = ttk.Frame(frm)
+        bar.grid(row=2, column=0, columnspan=2, sticky="ew", **pad)
+        addbar = ttk.Frame(bar)
+        addbar.pack(anchor="w")
+        ttk.Button(addbar, text="添加视频…", command=self.join_add_videos).pack(side="left", padx=2)
+        ttk.Button(addbar, text="添加图片序列…", command=self.join_add_imgdir).pack(side="left", padx=2)
+        ttk.Button(addbar, text="添加文件夹…", command=self.join_add_folder).pack(side="left", padx=2)
+        movebar = ttk.Frame(bar)
+        movebar.pack(anchor="w", pady=(4, 0))
+        ttk.Button(movebar, text="上移", command=lambda: self.join_move(-1)).pack(side="left", padx=2)
+        ttk.Button(movebar, text="下移", command=lambda: self.join_move(1)).pack(side="left", padx=2)
+        ttk.Button(movebar, text="移除", command=self.join_remove).pack(side="left", padx=2)
+        ttk.Button(movebar, text="清空", command=self.join_clear).pack(side="left", padx=2)
+        ttk.Button(movebar, text="按文件名排序", command=self.join_sort_by_name).pack(side="left", padx=2)
+
+        # 选中片段的取用范围（掐头去尾）
+        rangef = ttk.Frame(frm)
+        rangef.grid(row=3, column=0, columnspan=2, sticky="ew", **pad)
+        ttk.Label(rangef, text="选中片段取用范围：").pack(side="left")
+        ttk.Label(rangef, text="入点").pack(side="left", padx=(6, 2))
+        ttk.Entry(rangef, textvariable=self.join_in, width=8).pack(side="left")
+        ttk.Label(rangef, text="秒").pack(side="left", padx=(1, 6))
+        ttk.Label(rangef, text="出点").pack(side="left", padx=(6, 2))
+        ttk.Entry(rangef, textvariable=self.join_out, width=8).pack(side="left")
+        ttk.Label(rangef, text="秒").pack(side="left", padx=(1, 6))
+        ttk.Button(rangef, text="应用", command=self.join_apply_range).pack(side="left", padx=2)
+        ttk.Button(rangef, text="恢复整段", command=self.join_clear_range).pack(side="left", padx=2)
+        ttk.Label(rangef, textvariable=self.join_clipinfo, foreground="#444").pack(side="left", padx=8)
+
+        ttk.Label(frm, textvariable=self.join_sum, foreground="#444").grid(
+            row=4, column=0, columnspan=2, sticky="w", padx=10)
+
+        # 输出位置：文件夹 / 覆盖视频文件 二选一
+        ttk.Label(frm, text="输出保存到：").grid(row=5, column=0, sticky="w", **pad)
+        outrow = ttk.Frame(frm)
+        outrow.grid(row=5, column=1, sticky="ew", padx=(0, 8), pady=5)
+        outrow.columnconfigure(0, weight=1)
+        ttk.Entry(outrow, textvariable=self.join_outdir).grid(row=0, column=0, sticky="ew")
+        ttk.Button(outrow, text="选文件夹…", command=self.join_pick_outdir).grid(row=0, column=1, padx=2)
+        ttk.Button(outrow, text="选视频…", command=self.join_pick_outfile).grid(row=0, column=2, padx=2)
+
+        ttk.Label(frm, text="输出文件名：").grid(row=6, column=0, sticky="w", **pad)
+        namerow = ttk.Frame(frm)
+        namerow.grid(row=6, column=1, sticky="ew", padx=(0, 8), pady=5)
+        namerow.columnconfigure(0, weight=1)
+        ttk.Entry(namerow, textvariable=self.join_outname).grid(row=0, column=0, sticky="ew")
+        ttk.Label(namerow, text="（留空则取第一段名字 + _拼接）",
+                  foreground="gray").grid(row=0, column=1, padx=6)
+
+        # 参数
+        param = ttk.LabelFrame(frm, text="参数")
+        param.grid(row=7, column=0, columnspan=2, sticky="ew", **pad)
+
+        ttk.Label(param, text="帧率 FPS：").grid(row=0, column=0, sticky="w", padx=6, pady=6)
+        self.join_fps_entry = ttk.Entry(param, textvariable=self.join_fps, width=8, state="readonly")
+        self.join_fps_entry.grid(row=0, column=1, padx=6)
+        ttk.Checkbutton(param, text="跟随第一段", variable=self.join_follow).grid(row=0, column=2, sticky="w")
+        ttk.Label(param, text="画质 CRF：").grid(row=0, column=3, sticky="w", padx=6)
+        ttk.Entry(param, textvariable=self.join_crf, width=8).grid(row=0, column=4, padx=6)
+
+        ttk.Label(param, text="成片分辨率：").grid(row=1, column=0, sticky="w", padx=6, pady=6)
+        ttk.Combobox(param, textvariable=self.join_res, width=16, state="readonly",
+                     values=["跟随第一段", "1920×1080", "3840×2160"]
+                     ).grid(row=1, column=1, columnspan=2, sticky="w", padx=6)
+        ttk.Checkbutton(param, text="参数一致时直接无损拼接（快）",
+                        variable=self.join_fast).grid(row=1, column=3, columnspan=2, sticky="w", padx=6)
+
+        ttk.Label(param, text="编码器：").grid(row=2, column=0, sticky="w", padx=6, pady=(0, 6))
+        cb = ttk.Combobox(param, textvariable=self.enc, width=16, state="readonly",
+                          values=ENC_MODES)
+        cb.grid(row=2, column=1, columnspan=2, sticky="w", padx=6)
+        cb.bind("<<ComboboxSelected>>", lambda e: self._save_cfg())
+        ttk.Label(param, text="每段都要转码，显卡编码收益最大。",
+                  foreground="gray").grid(row=2, column=3, columnspan=2, sticky="w", padx=6)
+
+        ttk.Label(param, text="帧率或分辨率不一致、含图片序列时，先统一转码再首尾相接；画面等比缩放居中补边，不拉伸变形。",
+                  foreground="gray", wraplength=760).grid(
+            row=3, column=0, columnspan=5, sticky="w", padx=6, pady=(0, 4))
+
+        ttk.Checkbutton(param, text="保留中间片段文件（默认拼接完即删除）",
+                        variable=self.join_keep_tmp).grid(row=4, column=0, columnspan=5, sticky="w", padx=6, pady=(0, 4))
+
+        self.join_btn = ttk.Button(frm, text="开 始 拼 接", command=self.join_start)
+        self.join_btn.grid(row=8, column=0, columnspan=2, sticky="ew", padx=6, pady=10)
+
+        # 行拖拽排序 + 选中变化时把该段的取用范围回填到输入框
+        self.clip_tree.bind("<ButtonPress-1>", self._join_drag_start)
+        self.clip_tree.bind("<B1-Motion>", self._join_drag_move)
+        self.clip_tree.bind("<ButtonRelease-1>", self._join_drag_drop)
+        self.clip_tree.bind("<<TreeviewSelect>>", lambda e: self._join_show_range())
+
+    def _locate_ffmpeg(self):
+        ff = find_ffmpeg()
+        self.ffmpeg.set(ff)
+        # ffprobe 与 ffmpeg 同目录
+        if ff:
+            fp = os.path.join(os.path.dirname(ff), "ffprobe.exe")
+            self.ffprobe.set(fp if os.path.exists(fp) else "")
+
+    def _enc_resolve(self, ff):
+        """按下拉选择决定这次用哪个编码器，返回 'x264' / 'nvenc'。
+
+        选「自动」时探测不到或探测失败就静默回退 CPU，不让编码器问题挡住出片。
+        """
+        mode = self.enc.get()
+        if mode.startswith("CPU"):
+            self.log_msg(f"[编码] {ENC_LABEL['x264']}（按设定）")
+            return "x264"
+        key = os.path.abspath(ff) if ff else ""
+        if key not in self._nvenc_cache:
+            self._nvenc_cache[key] = detect_nvenc(ff)
+        ok, why = self._nvenc_cache[key]
+        if ok:
+            self.log_msg(f"[编码] {ENC_LABEL['nvenc']}（QP = CRF-1，与 CPU 同档画质）")
+            return "nvenc"
+        if mode.startswith("显卡"):
+            self.log_msg(f"[编码] 显卡编码不可用（{why}）→ 已改用 {ENC_LABEL['x264']}")
+        else:
+            self.log_msg(f"[编码] 没探测到可用的显卡编码（{why}）→ 自动用 {ENC_LABEL['x264']}")
+        return "x264"
+
+    def _schedule_src_probe(self):
+        """原片路径变化后延迟一下再探测，避免手打字时每敲一下都起 ffprobe。"""
+        if self._probe_job:
+            try:
+                self.after_cancel(self._probe_job)
+            except Exception:
+                pass
+        self._probe_job = self.after(350, self._probe_src)
+
+    def _probe_src(self):
+        self._probe_job = None
+        src = self.src.get().strip()
+        if not src or not os.path.exists(src):
+            return
+        info = ffprobe_json(self.ffprobe.get(), src)
+        if not info:
+            return
+        self._src_info = info
+        frac = fps_from_probe(info)
+        if not frac:
+            self.log_msg("[原片] 读不到帧率，请取消『跟随原片』后手动填写")
+            return
+        if self.follow_fps.get():
+            self.fps.set(frac_str(frac))
+            self.log_msg(f"[原片] {os.path.basename(src)}  {info.get('width')}x{info.get('height')}  "
+                         f"{frac_str(frac)}fps（{frac}）→ 帧率已跟随原片")
+
+    def _apply_follow_state(self):
+        if self.follow_fps.get():
+            self.fps_entry.configure(state="readonly")
+            self._probe_src()
+        else:
+            self.fps_entry.configure(state="normal")
+
+    def _apply_join_follow(self):
+        """拼接页：勾『跟随第一段』时帧率框只读，并立即按第一段刷新。"""
+        if self.join_follow.get():
+            self.join_fps_entry.configure(state="readonly")
+            first = self.clips[0] if self.clips else None
+            if first and first["kind"] == "video":
+                frac = ffmpeg_frac(fps_from_probe(first.get("info")))
+                if frac:
+                    self.join_fps.set(frac_str(frac))
+        else:
+            self.join_fps_entry.configure(state="normal")
+        self._join_refresh()
+
+    def _refresh_mode(self):
+        """下轨选了视频时，禁用『图片合成成片』选项。"""
+        video_mode = bool(self.bot_video.get().strip())
+        if video_mode:
+            self.make_solo.set(False)
+            self.chk_solo.configure(state="disabled")
+        else:
+            self.chk_solo.configure(state="normal")
+
+    # ---------- 选择 ----------
+    def pick_src(self):
+        p = filedialog.askopenfilename(title="选择原片视频",
+                                       filetypes=[("视频文件", "*.mp4 *.mkv *.avi *.mov *.flv *.wmv *.ts")],
+                                       **self._dlg_kw("src"))
+        if p:
+            self.src.set(p)
+            if not self.outname.get():
+                self.outname.set(os.path.splitext(os.path.basename(p))[0])
+            self._remember_dir("src", p)
+
+    def pick_bot_video(self):
+        p = filedialog.askopenfilename(title="选择素材视频",
+                                       filetypes=[("视频文件", "*.mp4 *.mkv *.avi *.mov *.flv *.wmv *.ts")],
+                                       **self._dlg_kw("bot"))
+        if p:
+            self.bot_src.set(p)
+            if not self.outname.get():
+                self.outname.set(os.path.splitext(os.path.basename(p))[0])
+            self._remember_dir("bot", p)
+
+    def pick_imgdir(self):
+        p = filedialog.askdirectory(title="图片文件夹", **self._dlg_kw("bot"))
+        if p:
+            self.bot_src.set(p)
+            if not self.outname.get():
+                self.outname.set(os.path.basename(p))
+            self._remember_dir("bot", p)
+
+    def _sync_bot_source(self):
+        """下轨输入栏手改 / 选择后，按扩展名判定是视频文件还是图片目录。"""
+        p = self.bot_src.get().strip()
+        if not p:
+            self.bot_video.set("")
+            self.imgdir.set("")
+            self._refresh_mode()
+            return
+        if os.path.splitext(p)[1].lower() in VIDEO_EXTS:
+            self.bot_video.set(p)
+            self.imgdir.set("")
+        else:
+            self.imgdir.set(p)
+            self.bot_video.set("")
+        self._refresh_mode()
+
+    def _sync_outfile_name(self, *a):
+        """输出文件名手改后，覆盖目标视频只改文件名，保留目录与扩展名。"""
+        if self._syncing:
+            return
+        p = self.out_file.get().strip()
+        name = self.outname.get().strip()
+        if not p or not name:
+            return
+        d = os.path.dirname(p)
+        ext = os.path.splitext(p)[1]
+        new = os.path.join(d, name + ext)
+        self._syncing = True
+        self.out_file.set(new)
+        self.outdir.set(new)
+        self._syncing = False
+
+    def pick_outdir(self):
+        p = filedialog.askdirectory(title="选择输出保存文件夹", **self._dlg_kw("out"))
+        if p:
+            self.outdir.set(p)
+            self.out_file.set("")
+            self._remember_dir("out", p)
+
+    def pick_outfile(self):
+        p = filedialog.askopenfilename(title="选择要覆盖的视频文件",
+                                       filetypes=[("视频文件", "*.mp4 *.mkv *.avi *.mov *.flv *.wmv *.ts")],
+                                       **self._dlg_kw("out"))
+        if p:
+            self.out_file.set(p)
+            self.outdir.set(p)
+            self.outname.set(os.path.splitext(os.path.basename(p))[0])
+            self._remember_dir("out", p)
+
+    # ---------- 日志 ----------
+    def log_msg(self, msg):
+        self._queue.put(msg)
+
+    def _ui_call(self, fn):
+        """把回调丢回主线程执行：子线程里碰 Tk 会报 main thread is not in main loop。"""
+        self._queue.put(("call", fn))
+
+    def _drain_queue(self):
+        try:
+            while True:
+                msg = self._queue.get_nowait()
+                if isinstance(msg, tuple) and msg and msg[0] == "call":
+                    try:
+                        msg[1]()
+                    except Exception:
+                        pass
+                    continue
+                self.log.configure(state="normal")
+                self.log.insert("end", msg + "\n")
+                self.log.see("end")
+                self.log.configure(state="disabled")
+        except queue.Empty:
+            pass
+        self.after(100, self._drain_queue)
+
+    # ---------- 校验与执行 ----------
+    def start(self):
+        if self.running:
+            return
+        # 校验
+        imgdir = self.imgdir.get().strip()
+        bot_video = self.bot_video.get().strip()
+        src = self.src.get().strip()
+        outdir = self.outdir.get().strip()
+        video_mode = bool(bot_video)
+
+        if not self.make_solo.get() and not self.make_cmp.get() and not self.make_blend.get():
+            messagebox.showwarning("提示", "请至少勾选一个输出：成片、对比片或叠片")
+            return
+
+        # 下轨来源校验：视频优先，否则图片文件夹
+        seq = None
+        if video_mode:
+            if not os.path.exists(bot_video):
+                messagebox.showerror("素材视频不存在", bot_video)
+                return
+        else:
+            seq = scan_image_sequence(imgdir)
+            if seq["error"]:
+                messagebox.showerror("图片识别失败", seq["error"])
+                return
+            self.log_msg(f"[图片] 识别到 {seq['count']} 帧，编号 {seq['digits']} 位，"
+                         f"起始 {seq['start']}，格式 {os.path.basename(seq['pattern'])}")
+            if seq.get("skipped"):
+                self.log_msg(f"[图片] 已忽略 {seq['skipped']} 个命名不一致的文件")
+
+        if (self.make_cmp.get() or self.make_blend.get()) and not src:
+            messagebox.showerror("缺少原片", "生成对比片或叠片需要选择原片视频")
+            return
+        if src and not os.path.exists(src):
+            messagebox.showerror("原片不存在", src)
+            return
+        out_file = self.out_file.get().strip()
+        if not outdir and not out_file:
+            messagebox.showerror("缺少输出位置", "请选择输出文件夹，或选择要覆盖的视频文件")
+            return
+        if out_file:
+            if not os.path.exists(out_file):
+                messagebox.showerror("覆盖文件不存在", out_file)
+                return
+            if not messagebox.askyesno("覆盖确认", f"将覆盖已有视频：\n{out_file}\n是否继续？"):
+                return
+            base_dir = os.path.dirname(out_file)
+        else:
+            os.makedirs(outdir, exist_ok=True)
+            base_dir = outdir
+        if not self.ffmpeg.get() or not os.path.exists(self.ffmpeg.get()):
+            messagebox.showerror("缺少 ffmpeg", "请先指定 ffmpeg.exe 路径")
+            return
+
+        try:
+            crf = int(self.crf.get())
+            cmp_w = int(self.cmp_width.get())
+        except ValueError:
+            messagebox.showerror("参数错误", "CRF / 对比片宽度必须是数字")
+            return
+
+        # 探测原片（帧率以它为准）
+        src_info = {}
+        if src:
+            src_info = ffprobe_json(self.ffprobe.get(), src)
+            self.log_msg(f"[原片] {src}  {src_info.get('width')}x{src_info.get('height')} "
+                         f"{src_info.get('fps')}fps 音频={'有' if src_info['has_audio'] else '无'}")
+
+        # 帧率：默认跟随原片；读不到或取消勾选时才用手填值
+        src_frac = ffmpeg_frac(fps_from_probe(src_info)) if src else ""
+        if self.follow_fps.get() and src_frac:
+            fps_s = src_frac
+            self.fps.set(frac_str(src_frac))
+            self.log_msg(f"[帧率] 跟随原片 = {frac_str(src_frac)}fps（{fps_s}）")
+        else:
+            try:
+                fps_s = fps_rate(float(self.fps.get()))
+            except ValueError:
+                messagebox.showerror("参数错误", "帧率必须是数字")
+                return
+            if frac_value(fps_s) <= 0:
+                messagebox.showerror("参数错误", "帧率必须大于 0")
+                return
+            self.log_msg(f"[帧率] 手填 = {frac_str(fps_s)}fps（{fps_s}）")
+            if src_frac and abs(frac_value(src_frac) - frac_value(fps_s)) > 0.01:
+                self.log_msg(f"[警告] 原片是 {frac_str(src_frac)}fps，这里填的是 {frac_str(fps_s)}fps，"
+                             f"两边不一致会让切点整体漂，建议勾选『跟随原片』")
+        fps = frac_value(fps_s)
+
+        # 探测下轨视频
+        bot_info = {}
+        if video_mode:
+            bot_info = ffprobe_json(self.ffprobe.get(), bot_video)
+            self.log_msg(f"[素材视频] {bot_video}  {bot_info.get('width')}x{bot_info.get('height')} "
+                         f"{bot_info.get('fps')}fps 音频={'有' if bot_info['has_audio'] else '无'}")
+            if bot_info.get("fps") and abs(float(bot_info["fps"]) - fps) > 0.01:
+                self.log_msg(f"[警告] 素材视频是 {bot_info['fps']}fps，输出 {fps:g}fps 会按帧重采样，"
+                             f"切点可能差 1 帧，最好让素材和原片同帧率")
+
+        # 成片分辨率
+        res = self.res.get()
+        if res == "1920×1080":
+            vw, vh = 1920, 1080
+        elif res == "3840×2160":
+            vw, vh = 3840, 2160
+        elif res == "保持图片原始分辨率":
+            vw, vh = 0, 0  # 不缩放
+        else:
+            # 自动（跟随原片）：有原片跟原片；只出图片成片时跟第一张图的原始尺寸
+            vw = src_info.get("width") or bot_info.get("width") or 0
+            vh = src_info.get("height") or bot_info.get("height") or 0
+            if (not vw or not vh) and seq:
+                img_info = ffprobe_json(self.ffprobe.get(), seq.get("first") or "")
+                vw = img_info.get("width") or 0
+                vh = img_info.get("height") or 0
+            if not vw or not vh:
+                vw, vh = 1920, 1080
+                self.log_msg("[分辨率] 自动模式读不到原片/图片尺寸，回退 1920×1080")
+            else:
+                self.log_msg(f"[分辨率] 自动 → 跟随 {vw}×{vh}")
+
+        name = self.outname.get().strip()
+        if not name:
+            if seq:
+                name = seq["prefix"]
+            elif video_mode:
+                name = os.path.splitext(os.path.basename(bot_video))[0]
+            else:
+                name = "output"
+        if out_file:
+            cmp_path = out_file
+            solo_path = os.path.join(base_dir, f"{name}_合成.mp4")
+            blend_path = os.path.join(base_dir, f"{name}_叠片.mp4")
+        else:
+            solo_path = os.path.join(outdir, f"{name}_合成.mp4")
+            cmp_path = os.path.join(outdir, f"{name}_上下对比.mp4")
+            blend_path = os.path.join(outdir, f"{name}_叠片.mp4")
+
+        self.running = True
+        self.btn.configure(state="disabled")
+        self._save_cfg()
+        ff_path = self.ffmpeg.get()
+        enc = self._enc_resolve(ff_path)
+        t = threading.Thread(target=self._run,
+                             args=(seq, src, src_info, bot_video, bot_info, video_mode,
+                                   fps_s, crf, vw, vh, cmp_w, solo_path, cmp_path, blend_path,
+                                   bool(self.make_solo.get()), bool(self.make_cmp.get()),
+                                   bool(self.make_blend.get()), ff_path, enc),
+                             daemon=True)
+        t.start()
+
+    def _run(self, seq, src, src_info, bot_video, bot_info, video_mode,
+             fps_s, crf, vw, vh, cmp_w, solo_path, cmp_path, blend_path,
+             do_solo, do_cmp, do_blend, ff, enc="x264"):
+        try:
+            src_has_audio = src_info.get("has_audio", False) and bool(src)
+            bot_has_audio = bot_info.get("has_audio", False) if video_mode else False
+            venc = venc_args(enc, crf, fps_s)
+
+            # 组装输入：0 = 下轨（帧序列 / 视频），1 = 原片
+            if video_mode:
+                base_inputs = ["-i", bot_video]
+            else:
+                base_inputs = ["-start_number", str(seq["start"]), "-framerate", fps_s,
+                               "-i", seq["pattern"]]
+            if src:
+                base_inputs += ["-i", src]
+
+            # ---- 成片（仅图片模式）----
+            if do_solo and not video_mode:
+                self.log_msg("=" * 40)
+                self.log_msg("[成片] 开始生成：" + os.path.basename(solo_path))
+                if vw and vh:
+                    vf = f"[0:v]scale={vw}:{vh}:flags=lanczos[v]"
+                else:
+                    vf = "[0:v]copy[v]"
+                cmd = [ff, "-y"] + base_inputs + [
+                    "-filter_complex", vf, "-map", "[v]"
+                ]
+                if src_has_audio:
+                    cmd += ["-map", "1:a:0"]
+                cmd += venc
+                if src_has_audio:
+                    cmd += ["-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000"]
+                else:
+                    cmd += ["-an"]
+                cmd += ["-shortest", solo_path]
+                self._exec(cmd, "成片")
+
+            # ---- 对比片 ----
+            if do_cmp:
+                self.log_msg("=" * 40)
+                self.log_msg("[对比片] 开始生成：" + os.path.basename(cmp_path))
+                ref_w = src_info.get("width") or bot_info.get("width") or 1920
+                ref_h = src_info.get("height") or bot_info.get("height") or 1080
+                ch = int(round(cmp_w * (ref_h / max(ref_w, 1))))
+                if ch == 0:
+                    ch = 1080
+                vf = (
+                    f"[1:v]fps={fps_s},setpts=N/({fps_s}*TB),"
+                    f"scale={cmp_w}:{ch}:flags=lanczos,"
+                    f"pad={cmp_w}:{ch}:(ow-iw)/2:(oh-ih)/2,setsar=1[top];"
+                    f"[0:v]fps={fps_s},setpts=N/({fps_s}*TB),"
+                    f"scale={cmp_w}:{ch}:flags=lanczos,"
+                    f"pad={cmp_w}:{ch}:(ow-iw)/2:(oh-ih)/2,setsar=1[bot];"
+                    f"[top][bot]vstack=inputs=2[v]"
+                )
+                cmd = [ff, "-y"] + base_inputs + [
+                    "-filter_complex", vf, "-map", "[v]"
+                ]
+                if src_has_audio:
+                    cmd += ["-map", "1:a:0"]
+                elif bot_has_audio:
+                    cmd += ["-map", "0:a:0"]
+                cmd += venc
+                if src_has_audio or bot_has_audio:
+                    cmd += ["-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000"]
+                else:
+                    cmd += ["-an"]
+                cmd += ["-shortest", cmp_path]
+                self._exec(cmd, "对比片")
+
+            # ---- 叠片（原片 + 素材各 50% 混合）----
+            if do_blend:
+                self.log_msg("=" * 40)
+                self.log_msg("[叠片] 开始生成：" + os.path.basename(blend_path))
+                bw = vw or src_info.get("width") or bot_info.get("width") or 1920
+                bh = vh or src_info.get("height") or bot_info.get("height") or 1080
+                vf = (
+                    f"[1:v]fps={fps_s},setpts=N/({fps_s}*TB),"
+                    f"scale={bw}:{bh}:flags=lanczos,"
+                    f"pad={bw}:{bh}:(ow-iw)/2:(oh-ih)/2,setsar=1[a];"
+                    f"[0:v]fps={fps_s},setpts=N/({fps_s}*TB),"
+                    f"scale={bw}:{bh}:flags=lanczos,"
+                    f"pad={bw}:{bh}:(ow-iw)/2:(oh-ih)/2,setsar=1[b];"
+                    f"[a][b]blend=all_mode=overlay:all_opacity=0.5[v]"
+                )
+                cmd = [ff, "-y"] + base_inputs + [
+                    "-filter_complex", vf, "-map", "[v]"
+                ]
+                if src_has_audio:
+                    cmd += ["-map", "1:a:0"]
+                elif bot_has_audio:
+                    cmd += ["-map", "0:a:0"]
+                cmd += venc
+                if src_has_audio or bot_has_audio:
+                    cmd += ["-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000"]
+                else:
+                    cmd += ["-an"]
+                cmd += ["-shortest", blend_path]
+                self._exec(cmd, "叠片")
+
+            self.log_msg("=" * 40)
+            self.log_msg("全部完成 ✔")
+            if do_solo and not video_mode:
+                self.log_msg("成片：" + solo_path)
+            if do_cmp:
+                self.log_msg("对比片：" + cmp_path)
+            if do_blend:
+                self.log_msg("叠片：" + blend_path)
+            self._ui_call(lambda: messagebox.showinfo("完成", "视频已生成完毕。"))
+        except Exception as e:
+            self.log_msg("出错：" + str(e))
+            self._ui_call(lambda: messagebox.showerror("执行出错", str(e)))
+        finally:
+            self.running = False
+            self._ui_call(lambda: self.btn.configure(state="normal"))
+
+    def _exec(self, cmd, tag):
+        self.log_msg(" ".join('"%s"' % c if " " in c else c for c in cmd))
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding="utf-8", errors="replace",
+                                bufsize=1, creationflags=_NO_WIN)
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line:
+                self.log_msg(f"[{tag}] " + line)
+        proc.wait()
+        if proc.returncode != 0:
+            raise RuntimeError(f"{tag} ffmpeg 退出码 {proc.returncode}")
+
+    # ---------- 顺序拼接：片段管理 ----------
+    def _join_sel_index(self):
+        sel = self.clip_tree.selection()
+        if not sel:
+            return -1
+        try:
+            return int(sel[0]) - 1
+        except Exception:
+            return -1
+
+    def _add_clip(self, kind, path, seq=None, info=None):
+        if kind == "video":
+            if info is None:
+                info = ffprobe_json(self.ffprobe.get(), path)
+            self.clips.append({"kind": "video", "path": path, "info": info,
+                               "seq": None, "duration": float(info.get("duration") or 0)})
+        else:
+            self.clips.append({"kind": "img", "path": path, "info": None,
+                               "seq": seq or {}, "duration": 0.0})
+
+    def join_add_videos(self):
+        paths = filedialog.askopenfilenames(
+            title="选择要拼接的视频（可多选）",
+            filetypes=[("视频文件", "*.mp4 *.mkv *.avi *.mov *.flv *.wmv *.ts")],
+            **self._dlg_kw("join_videos"))
+        if not paths:
+            return
+        for p in paths:
+            self._add_clip("video", p)
+        self.log_msg(f"[拼接] 加入 {len(paths)} 个视频（按选择顺序排在列表末尾）")
+        self._remember_dir("join_videos", paths[0])
+        self._join_after_change(keep=len(self.clips))
+
+    def join_add_imgdir(self):
+        p = filedialog.askdirectory(title="选择图片序列文件夹", **self._dlg_kw("join_imgdir"))
+        if not p:
+            return
+        seq = scan_image_sequence(p)
+        if seq["error"]:
+            messagebox.showerror("图片识别失败", seq["error"])
+            return
+        self._add_clip("img", p, seq=seq)
+        self.log_msg(f"[拼接] 加入图片序列：{seq['count']} 帧，编号 {seq['digits']} 位，"
+                     f"起始 {seq['start']}，格式 {os.path.basename(seq['pattern'])}")
+        if seq.get("skipped"):
+            self.log_msg(f"[拼接] 该目录已忽略 {seq['skipped']} 个命名不一致的文件")
+        self._remember_dir("join_imgdir", p)
+        self._join_after_change(keep=len(self.clips))
+
+    def join_add_folder(self):
+        p = filedialog.askdirectory(title="选择包含视频的文件夹（按文件名自然顺序加入）",
+                                    **self._dlg_kw("join_folder"))
+        if not p:
+            return
+        files = []
+        try:
+            for name in os.listdir(p):
+                full = os.path.join(p, name)
+                if os.path.isfile(full) and os.path.splitext(name)[1].lower() in VIDEO_EXTS:
+                    files.append(full)
+        except OSError as e:
+            messagebox.showerror("读取失败", str(e))
+            return
+        if not files:
+            messagebox.showwarning("提示", "该文件夹下没有视频文件")
+            return
+        files.sort(key=lambda f: natkey(os.path.basename(f)))
+        for f in files:
+            self._add_clip("video", f)
+        self.log_msg(f"[拼接] 从文件夹加入 {len(files)} 个视频（按文件名自然排序）")
+        self._remember_dir("join_folder", p)
+        self._join_after_change(keep=len(self.clips))
+
+    def join_sort_by_name(self):
+        if len(self.clips) < 2:
+            return
+        self.clips.sort(key=lambda c: natkey(os.path.basename(c["path"])))
+        self.log_msg("[拼接] 片段已按文件名重新排序")
+        self._join_after_change(keep=1)
+
+    def join_move(self, delta):
+        i = self._join_sel_index()
+        j = i + delta
+        if i < 0 or j < 0 or j >= len(self.clips):
+            return
+        self.clips[i], self.clips[j] = self.clips[j], self.clips[i]
+        self._join_after_change(keep=j + 1)
+
+    def join_remove(self):
+        i = self._join_sel_index()
+        if i < 0:
+            return
+        self.clips.pop(i)
+        self._join_after_change(keep=min(i + 1, len(self.clips)))
+
+    def join_clear(self):
+        if not self.clips:
+            return
+        if not messagebox.askyesno("清空", "确定清空片段列表吗？（只清列表，不删文件）"):
+            return
+        self.clips.clear()
+        self._join_after_change()
+
+    def _join_after_change(self, keep=None):
+        """列表变动后：帧率跟随第一段、自动补输出名、刷新表格与合计时长。"""
+        first = self.clips[0] if self.clips else None
+        if first and first["kind"] == "video" and self.join_follow.get():
+            frac = ffmpeg_frac(fps_from_probe(first.get("info")))
+            if frac:
+                self.join_fps.set(frac_str(frac))
+        if first and not self.join_outname.get().strip():
+            if first["kind"] == "video":
+                self.join_outname.set(os.path.splitext(os.path.basename(first["path"]))[0])
+            else:
+                self.join_outname.set(os.path.basename(first["path"]))
+        if not self.clips:
+            self.join_outname.set("")
+        self._join_refresh(keep)
+
+    def _join_refresh(self, keep=None):
+        tv = self.clip_tree
+        for it in tv.get_children():
+            tv.delete(it)
+        fps = frac_value(self._join_fps_frac()) or 24
+        total = 0.0
+        for i, c in enumerate(self.clips, 1):
+            info = c.get("info") or {}
+            if c["kind"] == "video":
+                kind = "视频"
+                detail = (f'{info.get("width")}×{info.get("height")} · '
+                          f'{frac_str(info.get("fps_frac")) or "-"}fps · '
+                          + ("有音频" if info.get("has_audio") else "无音频"))
+            else:
+                seq = c.get("seq") or {}
+                kind = "图片序列"
+                detail = f'{seq.get("count", 0)} 帧 · 编号 {seq.get("digits", 0)} 位'
+            cin = float(c.get("in") or 0)
+            cout = float(c.get("out") or 0)
+            if cin or cout:
+                cut = (f"{cin:g}~{cout:g}s" if cout else f"{cin:g}s 起")
+            else:
+                cut = "整段"
+            dur = self._clip_dur(c, fps)
+            c["duration"] = dur
+            total += dur
+            tv.insert("", "end", iid=str(i),
+                      values=(i, kind, os.path.basename(c["path"]), hms(dur), cut, detail))
+        if not self.clips:
+            self.join_sum.set("尚未添加片段")
+        else:
+            extra = "（图片序列按时长按当前帧率估算）" if any(c["kind"] == "img" for c in self.clips) else ""
+            self.join_sum.set(f"共 {len(self.clips)} 段，预计总时长 {hms(total)}{extra}")
+        if keep and 1 <= keep <= len(self.clips):
+            tv.selection_set(str(keep))
+            tv.see(str(keep))
+        self._join_show_range()
+
+    def _join_fps_frac(self):
+        """拼接用的帧率串：跟随第一段（读不到就用界面上的值）。"""
+        if self.join_follow.get() and self.clips:
+            first = self.clips[0]
+            if first["kind"] == "video":
+                frac = ffmpeg_frac(fps_from_probe(first.get("info")))
+                if frac:
+                    return frac
+        try:
+            return fps_rate(float(self.join_fps.get()))
+        except Exception:
+            return "24"
+
+    def join_pick_outdir(self):
+        p = filedialog.askdirectory(title="选择拼接成品的保存文件夹", **self._dlg_kw("join_out"))
+        if p:
+            self.join_outdir.set(p)
+            self.join_out_file.set("")
+            self._remember_dir("join_out", p)
+
+    def join_pick_outfile(self):
+        p = filedialog.askopenfilename(title="选择要覆盖的视频文件",
+                                       filetypes=[("视频文件", "*.mp4 *.mkv *.avi *.mov")],
+                                       **self._dlg_kw("join_out"))
+        if p:
+            self.join_out_file.set(p)
+            self.join_outdir.set(p)
+            self._remember_dir("join_out", p)
+
+    # ---------- 顺序拼接：执行 ----------
+    def join_start(self):
+        if self.running or self.join_running:
+            return
+        if not self.clips:
+            messagebox.showwarning("提示", "请先添加要拼接的片段")
+            return
+        ff = self.ffmpeg.get()
+        if not ff or not os.path.exists(ff):
+            messagebox.showerror("缺少 ffmpeg", "请先指定 ffmpeg.exe 路径")
+            return
+        try:
+            crf = int(self.join_crf.get())
+        except ValueError:
+            messagebox.showerror("参数错误", "CRF 必须是数字")
+            return
+        fps_s = self._join_fps_frac()
+        if frac_value(fps_s) <= 0:
+            messagebox.showerror("参数错误", "帧率必须大于 0")
+            return
+
+        # 分辨率：跟随第一段（图片序列看第一张图）/ 固定档
+        first = self.clips[0]
+        res = self.join_res.get()
+        if res == "1920×1080":
+            vw, vh = 1920, 1080
+        elif res == "3840×2160":
+            vw, vh = 3840, 2160
+        else:
+            if first["kind"] == "video":
+                info = first.get("info") or {}
+                vw, vh = info.get("width") or 0, info.get("height") or 0
+            else:
+                img_info = ffprobe_json(self.ffprobe.get(), (first.get("seq") or {}).get("first") or "")
+                vw, vh = img_info.get("width") or 0, img_info.get("height") or 0
+            if not vw or not vh:
+                vw, vh = 1920, 1080
+        vw -= vw % 2
+        vh -= vh % 2
+        if vw <= 0 or vh <= 0:
+            vw, vh = 1920, 1080
+
+        # 输出路径
+        out_file = self.join_out_file.get().strip()
+        outdir = self.join_outdir.get().strip()
+        name = self.join_outname.get().strip()
+        if not name:
+            name = (os.path.splitext(os.path.basename(first["path"]))[0]
+                    if first["kind"] == "video" else os.path.basename(first["path"]))
+        if out_file:
+            if not os.path.exists(out_file):
+                messagebox.showerror("覆盖文件不存在", out_file)
+                return
+            if not messagebox.askyesno("覆盖确认", f"将覆盖已有视频：\n{out_file}\n是否继续？"):
+                return
+            out_path = out_file
+        elif outdir:
+            try:
+                os.makedirs(outdir, exist_ok=True)
+            except OSError as e:
+                messagebox.showerror("输出目录无效", str(e))
+                return
+            out_path = os.path.join(outdir, name + "_拼接.mp4")
+        else:
+            messagebox.showerror("缺少输出位置", "请选择输出文件夹，或选择要覆盖的视频文件")
+            return
+
+        # 能否直接无损拼：全是视频，且编码参数完全一致
+        can_copy = bool(self.join_fast.get()) and all(c["kind"] == "video" for c in self.clips)
+        reason = ""
+        if can_copy:
+            keys = []
+            for c in self.clips:
+                info = c.get("info") or {}
+                if not (info.get("vcodec") and info.get("width")):
+                    can_copy = False
+                    reason = f"读不到 {os.path.basename(c['path'])} 的编码信息"
+                    break
+                keys.append(clip_join_key(info))
+            if can_copy and len(set(keys)) > 1:
+                can_copy = False
+                reason = "片段的编码 / 分辨率 / 帧率 / 音频参数不一致"
+            if can_copy and any((c.get("in") or c.get("out")) for c in self.clips):
+                can_copy = False
+                reason = "有片段设置了取用范围（掐头去尾必须重编码）"
+            if can_copy:
+                # 无损拼接不重编码，成片规格必然等于片段本身，跟设定不符就只能转码
+                info0 = self.clips[0].get("info") or {}
+                if (info0.get("width"), info0.get("height")) != (vw, vh):
+                    can_copy = False
+                    reason = f"要求的成片分辨率 {vw}×{vh} 与片段原始分辨率不一致"
+                elif ffmpeg_frac(info0.get("fps_frac")) != fps_s:
+                    can_copy = False
+                    reason = f"要求的帧率 {frac_str(fps_s)} 与片段原始帧率不一致"
+        elif not self.join_fast.get():
+            reason = "已取消『参数一致时直接无损拼接』"
+        elif any(c["kind"] == "img" for c in self.clips):
+            reason = "列表里有图片序列，需要先转成视频"
+        else:
+            reason = "无法判断"
+
+        self.log_msg("=" * 40)
+        self.log_msg(f"[拼接] {len(self.clips)} 段，帧率 {frac_str(fps_s)}fps（{fps_s}），"
+                     f"成片 {vw}×{vh}，CRF {crf}")
+        if can_copy:
+            self.log_msg("[拼接] 编码参数一致 → 走无损快速拼接（不重编码）")
+        else:
+            self.log_msg(f"[拼接] 先统一转码再拼接（原因：{reason}）")
+            if "图片序列" in reason:
+                self.log_msg("[拼接] 图片序列按当前帧率串成视频参与拼接")
+        self.log_msg("[拼接] 输出：" + out_path)
+
+        self.join_running = True
+        self.join_btn.configure(state="disabled")
+        self._save_cfg()
+        enc = self._enc_resolve(ff)
+        t = threading.Thread(target=self._join_run,
+                             args=(list(self.clips), ff, fps_s, crf, vw, vh, out_path,
+                                   can_copy, self.join_keep_tmp.get(), self.ffprobe.get(), enc),
+                             daemon=True)
+        t.start()
+
+    def _raw_dur(self, clip, fps):
+        """片段整段原始时长（不看掐头去尾）。"""
+        if clip["kind"] == "video":
+            return float((clip.get("info") or {}).get("duration") or 0)
+        seq = clip.get("seq") or {}
+        return (seq.get("count") or 0) / (frac_value(fps) or 24)
+
+    def _clip_dur(self, clip, fps):
+        """片段实际进成片的时长（已算上取用范围）。"""
+        total = self._raw_dur(clip, fps)
+        cin = float(clip.get("in") or 0)
+        cout = float(clip.get("out") or 0)
+        if cout > cin:
+            return max(0.0, cout - cin)
+        return max(0.0, total - cin)
+
+    # ---------- 拖拽排序 ----------
+    def _join_drag_start(self, ev):
+        self._drag_iid = self.clip_tree.identify_row(ev.y)
+        self._drag_moved = False
+
+    def _join_drag_move(self, ev):
+        iid = self._drag_iid
+        if not iid:
+            return
+        kids = self.clip_tree.get_children()
+        if not kids or iid not in kids:
+            return
+        tgt = self.clip_tree.identify_row(ev.y)
+        dest = kids.index(tgt) if tgt else len(kids) - 1
+        if dest != kids.index(iid):
+            self.clip_tree.move(iid, "", dest)
+            self._drag_moved = True
+
+    def _join_drag_drop(self, ev):
+        iid, moved = self._drag_iid, self._drag_moved
+        self._drag_iid, self._drag_moved = "", False
+        if not iid or not moved:
+            return
+        order = [int(x) for x in self.clip_tree.get_children()]
+        if sorted(order) != list(range(1, len(self.clips) + 1)):
+            return  # 中途有异常顺序就放弃，保持原样
+        self.clips = [self.clips[i - 1] for i in order]
+        keep = order.index(int(iid)) + 1
+        self._join_after_change(keep=keep)
+        self.log_msg(f"[拼接] 拖拽调整：该片段现在排第 {keep} 位")
+
+    # ---------- 取用范围（掐头去尾） ----------
+    def _join_show_range(self):
+        """选中行变化时，把该段当前的取用范围回填到输入框。"""
+        if self._filling_range:
+            return
+        i = self._join_sel_index()
+        self._filling_range = True
+        try:
+            if i < 0 or i >= len(self.clips):
+                self.join_in.set("")
+                self.join_out.set("")
+                self.join_clipinfo.set("未选中片段")
+                return
+            c = self.clips[i]
+            cin = float(c.get("in") or 0)
+            cout = float(c.get("out") or 0)
+            self.join_in.set(f"{cin:g}" if cin else "")
+            self.join_out.set(f"{cout:g}" if cout else "")
+            total = self._raw_dur(c, self._join_fps_frac())
+            if c["kind"] == "img":
+                seq = c.get("seq") or {}
+                self.join_clipinfo.set(f"{seq.get('count', 0)} 帧 / {hms(total)}")
+            else:
+                self.join_clipinfo.set(f"原长 {hms(total)}")
+        finally:
+            self._filling_range = False
+
+    def join_apply_range(self):
+        i = self._join_sel_index()
+        if i < 0:
+            messagebox.showwarning("提示", "请先在列表里选中要掐头去尾的片段")
+            return
+        c = self.clips[i]
+        total = self._raw_dur(c, self._join_fps_frac())
+        try:
+            cin = float(self.join_in.get().strip() or 0)
+            cout = float(self.join_out.get().strip() or 0)
+        except ValueError:
+            messagebox.showerror("参数错误", "入点 / 出点要填秒数，例如 1.5（留空表示从 0 / 到尾）")
+            return
+        if cin < 0 or cout < 0:
+            messagebox.showerror("参数错误", "入点 / 出点不能是负数")
+            return
+        if total > 0 and cin >= total - 1e-6:
+            messagebox.showerror("参数错误", f"入点 {cin:g}s 已到片段结尾（原长 {total:.2f}s）")
+            return
+        if cout and cout <= cin:
+            messagebox.showerror("参数错误", f"出点 {cout:g}s 必须大于入点 {cin:g}s")
+            return
+        if cout and total and cout > total + 1e-6:
+            messagebox.showerror("参数错误", f"出点 {cout:g}s 超出片段长度 {total:.2f}s")
+            return
+        c["in"] = cin
+        c["out"] = cout
+        used = self._clip_dur(c, self._join_fps_frac())
+        end = f"{cout:g}s" if cout else f"{total:.2f}s（到尾）"
+        self.log_msg(f"[拼接] 第 {i + 1} 段取 {cin:g}s → {end}，进片时长 {used:.2f}s")
+        self._join_after_change(keep=i + 1)
+
+    def join_clear_range(self):
+        i = self._join_sel_index()
+        if i < 0:
+            messagebox.showwarning("提示", "请先在列表里选中片段")
+            return
+        c = self.clips[i]
+        c["in"] = 0.0
+        c["out"] = 0.0
+        self.log_msg(f"[拼接] 第 {i + 1} 段恢复整段")
+        self._join_after_change(keep=i + 1)
+
+    def _join_run(self, clips, ff, fps_s, crf, vw, vh, out_path, can_copy, keep_tmp, ffprobe,
+                  enc="x264"):
+        tmpdir = ""
+        ok = False
+        try:
+            tmpdir = tempfile.mkdtemp(prefix="_join_", dir=os.path.dirname(os.path.abspath(out_path)))
+            ext = os.path.splitext(out_path)[1].lower() or ".mp4"
+            final_tmp = os.path.join(tmpdir, "joined" + ext)
+
+            def write_list(entries):
+                path = os.path.join(tmpdir, "concat.txt")
+                with open(path, "w", encoding="utf-8") as f:
+                    for e in entries:
+                        f.write(f"file '{concat_escape(e)}'\n")
+                return path
+
+            def concat_copy(entries, tag):
+                lst = write_list(entries)
+                cmd = [ff, "-y", "-hide_banner", "-f", "concat", "-safe", "0",
+                       "-i", lst]
+                cmd += ["-c", "copy"]
+                if ext == ".mp4":
+                    cmd += ["-movflags", "+faststart"]
+                cmd += [final_tmp]
+                self._exec_progress(cmd, tag)
+                return os.path.exists(final_tmp) and os.path.getsize(final_tmp) > 0
+
+            if can_copy:
+                if not concat_copy([c["path"] for c in clips], "无损拼接"):
+                    self.log_msg("[拼接] 无损拼接没成功，改走统一转码再拼接")
+                    can_copy = False
+
+            if not can_copy:
+                any_audio = any((c.get("info") or {}).get("has_audio")
+                                for c in clips if c["kind"] == "video")
+                if any_audio and not all((c.get("info") or {}).get("has_audio")
+                                         for c in clips if c["kind"] == "video"):
+                    self.log_msg("[拼接] 有片段没音轨，已为其补静音，保证音画长度对齐")
+                parts = []
+                n = len(clips)
+                for i, c in enumerate(clips, 1):
+                    dur = self._clip_dur(c, fps_s)
+                    part = os.path.join(tmpdir, f"part_{i:03d}.mp4")
+                    cmd = self._join_norm_cmd(ff, c, part, vw, vh, fps_s, crf, any_audio, dur, enc)
+                    self.log_msg(f"[拼接] ({i}/{n}) 统一规格 ← {os.path.basename(c['path'])}")
+                    self._exec_progress(cmd, f"拼接 {i}/{n}", dur)
+                    parts.append(part)
+                self.log_msg("[拼接] 各段规格已统一，开始首尾相接")
+                if not concat_copy(parts, "合并"):
+                    raise RuntimeError("合并失败")
+
+            os.replace(final_tmp, out_path)
+            ok = True
+            self.log_msg("=" * 40)
+            self.log_msg("[拼接] 完成 ✔ " + out_path)
+            if ffprobe and os.path.exists(ffprobe):
+                info = ffprobe_json(ffprobe, out_path)
+                if info:
+                    self.log_msg(f"[拼接] 成品 {info.get('width')}×{info.get('height')} "
+                                 f"{info.get('fps')}fps 时长 {hms(info.get('duration'))} "
+                                 f"音频={'有' if info.get('has_audio') else '无'}")
+                    self._ui_call(lambda: messagebox.showinfo(
+                        "拼接完成", f"已生成：\n{out_path}\n\n时长 {hms(info.get('duration'))}"))
+            else:
+                self._ui_call(lambda: messagebox.showinfo("拼接完成", f"已生成：\n{out_path}"))
+        except Exception as e:
+            self.log_msg("[拼接] 出错：" + str(e))
+            self._ui_call(lambda: messagebox.showerror("拼接出错", str(e)))
+        finally:
+            if tmpdir:
+                if ok and not keep_tmp:
+                    shutil.rmtree(tmpdir, ignore_errors=True)
+                else:
+                    self.log_msg("[拼接] 临时文件保留在：" + tmpdir)
+            self.join_running = False
+            self._ui_call(self._join_finish)
+
+    def _join_finish(self):
+        self.join_btn.configure(state="normal")
+
+    def _join_norm_cmd(self, ff, clip, out_part, vw, vh, fps_s, crf, any_audio, dur=0,
+                       enc="x264"):
+        """把一个片段规整成统一规格的中间片：同宽高 / 同帧率 / 同像素格式 / 同音频。
+
+        统一用 -t 卡死每段时长：补静音的 anullsrc 是无限长源，只靠 -shortest
+        在滤镜图里可能不生效（实测会一直编码下去），-t 才稳，顺带把音频尾部
+        padding 也切掉，保证后续 copy 拼接不会越拼越不同步。
+        """
+        if clip["kind"] == "video":
+            inputs = ["-i", clip["path"]]
+            has_a = bool((clip.get("info") or {}).get("has_audio"))
+        else:
+            seq = clip.get("seq") or {}
+            inputs = ["-start_number", str(seq.get("start", 1)), "-framerate", fps_s,
+                      "-i", seq.get("pattern", "")]
+            has_a = False
+        cmd = [ff, "-y", "-hide_banner"] + inputs
+        # 掐头去尾：在滤镜里 trim（不是输入端 -ss），解码后精确到帧
+        cin = float(clip.get("in") or 0)
+        cout = float(clip.get("out") or 0)
+        cut = cin > 0 or cout > 0
+        vparts = []
+        if cut:
+            t = f"trim=start={cin:.3f}"
+            if cout > cin:
+                t += f":end={cout:.3f}"
+            vparts += [t, "setpts=PTS-STARTPTS"]
+        vparts += [f"fps={fps_s}", f"setpts=N/({fps_s}*TB)",
+                   f"scale={vw}:{vh}:force_original_aspect_ratio=decrease:flags=lanczos",
+                   f"pad={vw}:{vh}:(ow-iw)/2:(oh-ih)/2", "setsar=1", "format=yuv420p"]
+        graph = ["[0:v]" + ",".join(vparts) + "[v]"]
+        maps = ["-map", "[v]"]
+        if any_audio:
+            if has_a:
+                aparts = []
+                if cut:
+                    at = f"atrim=start={cin:.3f}"
+                    if cout > cin:
+                        at += f":end={cout:.3f}"
+                    aparts += [at, "asetpts=PTS-STARTPTS"]
+                aparts.append("aformat=sample_fmts=fltp:sample_rates=48000:"
+                              "channel_layouts=stereo")
+                graph.append("[0:a]" + ",".join(aparts) + "[a]")
+            else:
+                # 没音轨的片段补静音，长度由 -t 卡着走
+                cmd += ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+                graph.append("[1:a]aformat=sample_fmts=fltp:sample_rates=48000:"
+                             "channel_layouts=stereo[a]")
+            maps += ["-map", "[a]"]
+        cmd += ["-filter_complex", ";".join(graph)] + maps
+        if any_audio:
+            cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+        else:
+            cmd += ["-an"]
+        cmd += venc_args(enc, crf, fps_s)
+        # 每段长度按整帧数卡死：只用 -t 秒数会在段尾留半帧，
+        # 拼起来后容器的 r_frame_rate 会被读成 48fps 这种假帧率。
+        fps_v = frac_value(fps_s) or 24.0
+        frames = int(round(float(dur) * fps_v)) if dur and dur > 0 else 0
+        if frames > 0:
+            cmd += ["-frames:v", str(frames)]
+            if any_audio:
+                cmd += ["-t", f"{frames / fps_v:.6f}"]
+        elif dur and dur > 0:
+            cmd += ["-t", f"{dur:.3f}"]
+        cmd += [out_part]
+        return cmd
+
+    def _exec_progress(self, cmd, tag, dur=0):
+        """跑 ffmpeg 并只按 10% 一步打进度，避免长片日志刷屏。"""
+        self.log_msg(" ".join('"%s"' % c if " " in c else c for c in cmd))
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding="utf-8", errors="replace",
+                                bufsize=1, creationflags=_NO_WIN)
+        last_pct = -10
+        tail = []
+        for line in proc.stdout:
+            line = line.rstrip()
+            if not line:
+                continue
+            tail.append(line)
+            if len(tail) > 10:
+                tail.pop(0)
+            m = re.search(r"time=(\d+):(\d+):(\d+\.?\d*)", line)
+            if m and dur > 0:
+                t = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                pct = min(100, int(t / dur * 100))
+                if pct >= last_pct + 10:
+                    last_pct = pct
+                    self.log_msg(f"[{tag}] {pct}%")
+        proc.wait()
+        if proc.returncode != 0:
+            self.log_msg(f"[{tag}] ffmpeg 末尾输出：")
+            for l in tail[-8:]:
+                self.log_msg("    " + l)
+            raise RuntimeError(f"{tag} ffmpeg 退出码 {proc.returncode}")
+
+
+if __name__ == "__main__":
+    app = App()
+    app.mainloop()

@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.pyc
+
+# PyInstaller 打包产物（exe 体积大，走本地打包 / Release 附件，不进仓库）
+build/
+dist/
+*.exe
+
+# 旧备份
+*.bak
