@@ -30,12 +30,10 @@ APP_TITLE = "视频合成 · 对比 / 拼接 / 提亮 工具"
 VIDEO_EXTS = (".mp4", ".mkv", ".avi", ".mov", ".flv", ".wmv", ".ts")
 IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tiff")
 
-# 默认 ffmpeg 候选路径
-FFMPEG_CANDIDATES = [
-    r"<local-tool-path>",
-    r"<local-tool-path>",
-    r"<local-tool-path>",
-]
+# 源码运行时的 ffmpeg 候选目录：不写死本机用户名 / 软件安装路径。
+# 打包版 ffmpeg/ffprobe 由 spec 内置（见 resource_base_dir）；源码运行时按顺序找：
+# 脚本 / exe 同目录 → PATH；都找不到就在界面手动指定 ffmpeg.exe。
+FFMPEG_CANDIDATES = []
 
 
 def resource_base_dir():

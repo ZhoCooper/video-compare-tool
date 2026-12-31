@@ -4,7 +4,7 @@
 
 > 作者：ZhoCooper（取 `git config user.name`；本文件当天由 ZhoCooper 编写，他人请另建自己账号名的文件）
 
-> 关联：`README.md`、`使用说明.md`；本地笔记速查页《<笔记页>》。前一篇：无（本日首篇）。
+> 关联：`README.md`、`使用说明.md`。前一篇：无（本日首篇）。
 
 ---
 

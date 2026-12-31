@@ -4,7 +4,9 @@
 a = Analysis(
     ['video_compare_tool.py'],
     pathex=[],
-    binaries=[('<local-tool-path>', '.'), ('<local-tool-path>', '.')],
+    # 打包前把本机 ffmpeg.exe / ffprobe.exe 放到本 spec 同目录（二进制不进 git）；
+    # 路径按打包机现场实际填，不要写死别人机器的用户名路径。
+    binaries=[('ffmpeg.exe', '.'), ('ffprobe.exe', '.')],
     datas=[],
     hiddenimports=[],
     hookspath=[],
