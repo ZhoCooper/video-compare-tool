@@ -284,6 +284,27 @@ def clip_join_key(info):
 ENC_MODES = ["自动（有显卡用显卡）", "CPU（兼容最好）", "显卡（NVENC）"]
 ENC_LABEL = {"x264": "CPU libx264", "nvenc": "显卡 NVENC"}
 
+# 暗场提亮档位：先降噪（提亮会把噪点一起放大）→ curves 抬暗部黑场 → eq 调对比/伽马/亮度。
+# curve: curves 滤镜暗部控制点（输入/输出，0=纯黑 1=纯白）；denoise: hqdn3d 四路参数。
+BRIGHT_LEVELS = {
+    "轻度提亮": {
+        "curve": "0/0.08:0.25/0.35:1/1",
+        "contrast": "1.05", "gamma": "1.35", "brightness": "0.02",
+        "denoise": "1:1:4:4",
+    },
+    "标准提亮": {
+        "curve": "0/0.15:0.3/0.5:1/1",
+        "contrast": "1.10", "gamma": "1.70", "brightness": "0.05",
+        "denoise": "1.5:1.5:6:6",
+    },
+    "强力提亮": {
+        "curve": "0/0.22:0.3/0.6:1/1",
+        "contrast": "1.15", "gamma": "2.20", "brightness": "0.09",
+        "denoise": "2:2:8:8",
+    },
+}
+BRIGHT_LEVEL_NAMES = list(BRIGHT_LEVELS.keys())
+
 
 def detect_nvenc(ff, timeout=25):
     """真编一帧试试，光看 -encoders 列表不作数。
@@ -416,6 +437,14 @@ class App(tk.Tk):
         self._drag_moved = False
         self._filling_range = False
 
+        # ---- 视频提亮页 ----
+        self.bright_clips = []              # [{path, info}]
+        self.bright_outdir = tk.StringVar()
+        self.bright_level = tk.StringVar(value=BRIGHT_LEVEL_NAMES[1])
+        self.bright_denoise = tk.BooleanVar(value=True)
+        self.bright_crf = tk.StringVar(value="18")
+        self.bright_running = False
+
         self.running = False
         self._syncing = False
         self._queue = queue.Queue()
@@ -446,6 +475,11 @@ class App(tk.Tk):
                 "bot": self.bot_src.get().strip(),
                 "out": self.out_file.get().strip() or self.outdir.get().strip(),
                 "join_out": self.join_out_file.get().strip() or self.join_outdir.get().strip(),
+                "bright_out": self.bright_outdir.get().strip(),
+            },
+            "bright": {
+                "level": self.bright_level.get(),
+                "denoise": bool(self.bright_denoise.get()),
             },
             "dirs": self._dlg_dirs,
         }
@@ -480,6 +514,15 @@ class App(tk.Tk):
             elif os.path.isfile(jo):
                 self.join_out_file.set(jo)
                 restored.append("拼接覆盖目标")
+        bo = (p.get("bright_out") or "").strip()
+        if bo and os.path.isdir(bo):
+            self.bright_outdir.set(bo)
+            restored.append("提亮输出目录")
+        br = self.cfg.get("bright") or {}
+        if br.get("level") in BRIGHT_LEVELS:
+            self.bright_level.set(br["level"])
+        if "denoise" in br:
+            self.bright_denoise.set(bool(br["denoise"]))
         if restored or self.enc.get() != ENC_MODES[0]:
             self.log_msg(f"[配置] 已沿用上次设置（编码器：{self.enc.get()}"
                          + (f"；路径：{'、'.join(restored)}" if restored else "") + "）")
@@ -510,10 +553,13 @@ class App(tk.Tk):
         self.nb.pack(fill="both", expand=True)
         tab_cmp = ttk.Frame(self.nb)
         tab_join = ttk.Frame(self.nb)
+        tab_bright = ttk.Frame(self.nb)
         self.nb.add(tab_cmp, text="   上下对比 / 叠片   ")
         self.nb.add(tab_join, text="   顺序拼接   ")
+        self.nb.add(tab_bright, text="   视频提亮   ")
         self._build_compare_tab(tab_cmp)
         self._build_join_tab(tab_join)
+        self._build_bright_tab(tab_bright)
 
         # 日志（两页共用一份）
         logf = ttk.LabelFrame(root, text="日志")
@@ -707,6 +753,71 @@ class App(tk.Tk):
         self.clip_tree.bind("<B1-Motion>", self._join_drag_move)
         self.clip_tree.bind("<ButtonRelease-1>", self._join_drag_drop)
         self.clip_tree.bind("<<TreeviewSelect>>", lambda e: self._join_show_range())
+
+    def _build_bright_tab(self, frm):
+        """视频提亮页：把偏暗的视频逐段提亮到能看清，保留原片分辨率 / 帧率 / 音频。"""
+        pad = {"padx": 8, "pady": 5}
+        frm.columnconfigure(1, weight=1)
+        frm.rowconfigure(1, weight=1)
+
+        ttk.Label(frm, text="待提亮视频（可多选批量处理；保持原分辨率与帧率，只调画面明暗）：").grid(
+            row=0, column=0, columnspan=2, sticky="w", **pad)
+
+        listf = ttk.Frame(frm)
+        listf.grid(row=1, column=0, columnspan=2, sticky="nsew", **pad)
+        listf.columnconfigure(0, weight=1)
+        cols = ("no", "file", "spec", "dur")
+        self.bright_tree = ttk.Treeview(listf, columns=cols, show="headings", height=9,
+                                        selectmode="browse")
+        heads = {"no": ("序", 40), "file": ("文件", 340),
+                 "spec": ("规格", 220), "dur": ("时长", 80)}
+        for c, (text, w) in heads.items():
+            self.bright_tree.heading(c, text=text)
+            self.bright_tree.column(c, width=w, anchor="w" if c in ("file", "spec") else "center",
+                                    stretch=(c == "file"))
+        self.bright_tree.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(listf, orient="vertical", command=self.bright_tree.yview)
+        sb.grid(row=0, column=1, sticky="ns")
+        self.bright_tree.configure(yscrollcommand=sb.set)
+
+        bar = ttk.Frame(frm)
+        bar.grid(row=2, column=0, columnspan=2, sticky="ew", **pad)
+        ttk.Button(bar, text="添加视频…", command=self.bright_add_videos).pack(side="left", padx=2)
+        ttk.Button(bar, text="移除", command=self.bright_remove).pack(side="left", padx=2)
+        ttk.Button(bar, text="清空", command=self.bright_clear).pack(side="left", padx=2)
+
+        # 输出目录
+        ttk.Label(frm, text="输出保存到：").grid(row=3, column=0, sticky="w", **pad)
+        outrow = ttk.Frame(frm)
+        outrow.grid(row=3, column=1, sticky="ew", padx=(0, 8), pady=5)
+        outrow.columnconfigure(0, weight=1)
+        ttk.Entry(outrow, textvariable=self.bright_outdir).grid(row=0, column=0, sticky="ew")
+        ttk.Button(outrow, text="选文件夹…", command=self.bright_pick_outdir).grid(row=0, column=1, padx=2)
+
+        # 参数
+        param = ttk.LabelFrame(frm, text="参数")
+        param.grid(row=4, column=0, columnspan=2, sticky="ew", **pad)
+
+        ttk.Label(param, text="提亮档位：").grid(row=0, column=0, sticky="w", padx=6, pady=6)
+        ttk.Combobox(param, textvariable=self.bright_level, width=14, state="readonly",
+                     values=BRIGHT_LEVEL_NAMES).grid(row=0, column=1, sticky="w", padx=6)
+        ttk.Checkbutton(param, text="提亮前先降噪（压住被放大的暗场噪点）",
+                        variable=self.bright_denoise).grid(row=0, column=2, columnspan=2, sticky="w", padx=6)
+
+        ttk.Label(param, text="画质 CRF：").grid(row=1, column=0, sticky="w", padx=6, pady=(0, 6))
+        ttk.Entry(param, textvariable=self.bright_crf, width=8).grid(row=1, column=1, padx=6)
+        ttk.Label(param, text="编码器：").grid(row=1, column=2, sticky="w", padx=6)
+        cb = ttk.Combobox(param, textvariable=self.enc, width=16, state="readonly",
+                          values=ENC_MODES)
+        cb.grid(row=1, column=3, sticky="w", padx=6)
+        cb.bind("<<ComboboxSelected>>", lambda e: self._save_cfg())
+
+        ttk.Label(param, text="档位从浅到深：轻度 = 稍暗的片子；标准 = 常见暗场景；强力 = 几乎看不清的极暗画面（高光可能偏亮）。",
+                  foreground="gray", wraplength=760).grid(
+            row=2, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 4))
+
+        self.bright_btn = ttk.Button(frm, text="开 始 提 亮", command=self.bright_start)
+        self.bright_btn.grid(row=5, column=0, columnspan=2, sticky="ew", padx=6, pady=10)
 
     def _locate_ffmpeg(self):
         ff = find_ffmpeg()
@@ -1684,6 +1795,181 @@ class App(tk.Tk):
 
     def _join_finish(self):
         self.join_btn.configure(state="normal")
+
+    # ---------- 视频提亮：片段管理 ----------
+    def bright_add_videos(self):
+        paths = filedialog.askopenfilenames(
+            title="选择要提亮的视频（可多选）",
+            filetypes=[("视频文件", "*.mp4 *.mkv *.avi *.mov *.flv *.wmv *.ts")],
+            **self._dlg_kw("bright_videos"))
+        if not paths:
+            return
+        added = 0
+        for p in paths:
+            if any(c["path"] == p for c in self.bright_clips):
+                continue
+            info = ffprobe_json(self.ffprobe.get(), p)
+            self.bright_clips.append({"path": p, "info": info})
+            added += 1
+        self.log_msg(f"[提亮] 加入 {added} 个视频")
+        self._remember_dir("bright_videos", paths[0])
+        self._bright_refresh()
+
+    def bright_remove(self):
+        sel = self.bright_tree.selection()
+        if not sel:
+            return
+        i = int(sel[0]) - 1
+        if 0 <= i < len(self.bright_clips):
+            self.bright_clips.pop(i)
+            self._bright_refresh()
+
+    def bright_clear(self):
+        if not self.bright_clips:
+            return
+        if not messagebox.askyesno("清空", "确定清空待提亮列表吗？（只清列表，不删文件）"):
+            return
+        self.bright_clips.clear()
+        self._bright_refresh()
+
+    def bright_pick_outdir(self):
+        p = filedialog.askdirectory(title="选择提亮成品的保存文件夹", **self._dlg_kw("bright_out"))
+        if p:
+            self.bright_outdir.set(p)
+            self._remember_dir("bright_out", p)
+
+    def _bright_refresh(self):
+        tv = self.bright_tree
+        for it in tv.get_children():
+            tv.delete(it)
+        for i, c in enumerate(self.bright_clips, 1):
+            info = c.get("info") or {}
+            spec = (f'{info.get("width") or "-"}×{info.get("height") or "-"} · '
+                    f'{frac_str(info.get("fps_frac")) or info.get("fps") or "-"}fps · '
+                    + ("有音频" if info.get("has_audio") else "无音频"))
+            tv.insert("", "end", iid=str(i),
+                      values=(i, os.path.basename(c["path"]), spec,
+                              hms(float(info.get("duration") or 0))))
+
+    # ---------- 视频提亮：执行 ----------
+    def bright_start(self):
+        if self.running or self.bright_running:
+            return
+        if not self.bright_clips:
+            messagebox.showwarning("提示", "请先添加要提亮的视频")
+            return
+        ff = self.ffmpeg.get()
+        if not ff or not os.path.exists(ff):
+            messagebox.showerror("缺少 ffmpeg", "请先指定 ffmpeg.exe 路径")
+            return
+        outdir = self.bright_outdir.get().strip()
+        if not outdir:
+            messagebox.showerror("缺少输出位置", "请选择成品保存文件夹")
+            return
+        try:
+            crf = int(self.bright_crf.get())
+        except ValueError:
+            messagebox.showerror("参数错误", "CRF 必须是数字")
+            return
+        level = self.bright_level.get()
+        if level not in BRIGHT_LEVELS:
+            messagebox.showerror("参数错误", "提亮档位无效，请重新选择")
+            return
+        try:
+            os.makedirs(outdir, exist_ok=True)
+        except OSError as e:
+            messagebox.showerror("输出目录无效", str(e))
+            return
+
+        denoise = self.bright_denoise.get()
+        self.log_msg("=" * 40)
+        self.log_msg(f"[提亮] {len(self.bright_clips)} 段，档位「{level}」，"
+                     f"{'降噪开' if denoise else '降噪关'}，CRF {crf}")
+        self.log_msg("[提亮] 输出：" + outdir)
+
+        self.bright_running = True
+        self.bright_btn.configure(state="disabled")
+        self._save_cfg()
+        enc = self._enc_resolve(ff)
+        t = threading.Thread(target=self._bright_run,
+                             args=(list(self.bright_clips), ff, crf, outdir,
+                                   level, denoise, enc, self.ffprobe.get()),
+                             daemon=True)
+        t.start()
+
+    def _bright_run(self, clips, ff, crf, outdir, level, denoise, enc, ffprobe):
+        try:
+            n = len(clips)
+            done = 0
+            for i, c in enumerate(clips, 1):
+                path = c["path"]
+                info = c.get("info") or {}
+                dur = float(info.get("duration") or 0)
+                if not os.path.exists(path):
+                    self.log_msg(f"[提亮] ({i}/{n}) 文件不存在，已跳过：{path}")
+                    continue
+                stem = os.path.splitext(os.path.basename(path))[0]
+                out_path = os.path.join(outdir, f"{stem}_提亮.mp4")
+                self.log_msg(f"[提亮] ({i}/{n}) ← {os.path.basename(path)}")
+                cmd = self._bright_norm_cmd(ff, c, out_path, crf, level, denoise, enc, dur)
+                self._exec_progress(cmd, f"提亮 {i}/{n}", dur)
+                done += 1
+                if ffprobe and os.path.exists(ffprobe) and os.path.exists(out_path):
+                    o = ffprobe_json(ffprobe, out_path)
+                    if o:
+                        self.log_msg(f"[提亮] 成品 {o.get('width')}×{o.get('height')} "
+                                     f"{o.get('fps')}fps 时长 {hms(o.get('duration'))}")
+            self.log_msg("=" * 40)
+            self.log_msg(f"[提亮] 完成 ✔ 共 {done}/{n} 段 → " + outdir)
+            self._ui_call(lambda: messagebox.showinfo("提亮完成", f"已提亮 {done} 段：\n{outdir}"))
+        except Exception as e:
+            self.log_msg("[提亮] 出错：" + str(e))
+            self._ui_call(lambda: messagebox.showerror("提亮出错", str(e)))
+        finally:
+            self.bright_running = False
+            self._ui_call(self._bright_finish)
+
+    def _bright_finish(self):
+        self.bright_btn.configure(state="normal")
+
+    def _bright_norm_cmd(self, ff, clip, out_path, crf, level, denoise, enc, dur=0):
+        """把一段视频提亮成成品：保持原分辨率 / 帧率，只改画面明暗，音频原样保留。"""
+        info = clip.get("info") or {}
+        fps_s = ffmpeg_frac(fps_from_probe(info)) or "24"
+        has_a = bool(info.get("has_audio"))
+        L = BRIGHT_LEVELS[level]
+        vparts = []
+        if denoise:
+            vparts.append(f"hqdn3d={L['denoise']}")
+        vparts += [
+            f"curves=all={L['curve']}",
+            f"eq=contrast={L['contrast']}:gamma={L['gamma']}:brightness={L['brightness']}:saturation=1.0",
+            f"fps={fps_s}", f"setpts=N/({fps_s}*TB)", "setsar=1", "format=yuv420p",
+        ]
+        cmd = [ff, "-y", "-hide_banner", "-i", clip["path"]]
+        graph = ["[0:v]" + ",".join(vparts) + "[v]"]
+        maps = ["-map", "[v]"]
+        if has_a:
+            graph.append("[0:a]aformat=sample_fmts=fltp:sample_rates=48000:"
+                         "channel_layouts=stereo[a]")
+            maps += ["-map", "[a]"]
+        cmd += ["-filter_complex", ";".join(graph)] + maps
+        if has_a:
+            cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+        else:
+            cmd += ["-an"]
+        cmd += venc_args(enc, crf, fps_s)
+        # 时长按整帧卡死，避免段尾留半帧造成假帧率
+        fps_v = frac_value(fps_s) or 24.0
+        frames = int(round(float(dur) * fps_v)) if dur and dur > 0 else 0
+        if frames > 0:
+            cmd += ["-frames:v", str(frames)]
+            if has_a:
+                cmd += ["-t", f"{frames / fps_v:.6f}"]
+        elif dur and dur > 0:
+            cmd += ["-t", f"{dur:.3f}"]
+        cmd += [out_path]
+        return cmd
 
     def _join_norm_cmd(self, ff, clip, out_part, vw, vh, fps_s, crf, any_audio, dur=0,
                        enc="x264"):
