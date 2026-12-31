@@ -161,3 +161,41 @@
 - **列待做清单前先 grep**：自研工具功能多，凭记忆列缺口必漏也必重。
 - **拆入口要拆成"校验 + 执行"两段**：一旦有了第二个触发入口（队列、定时、命令行），共用校验比复制一份靠谱。
 - **删功能连调用点一起改**，然后靠探针里那条"真跑一遍"的用例兜住签名漂移。
+
+---
+
+## 续记五（无源码提交 · 把 v1.3.0 发上 Release，远端 latest 首次离开 v1.0.0）
+
+> 续记四的「仍未做 1」办掉了：建 release、传资产、回读核对，latest 从 v1.0.0 变成 v1.3.0。
+
+**一、做了什么**
+
+| 步骤 | 做法 | 结果 |
+|---|---|---|
+| 建 release | GitHub API `POST /releases`，`tag_name=v1.3.0`、`target_commitish=main`、`draft=false`、`prerelease=false` | id 505602532，tag 自动建在 main 上 |
+| 写说明 | 照 `CHANGELOG` 的 1.3.0 三条 + 一条「移除试验性出片自检」写 Markdown | 正文 563 字 |
+| 传资产 | `POST uploads.github.com/.../assets?name=video-compare-tool-v1.3.0.exe`，`application/octet-stream` | id 979109429，70,933,262 B，state=uploaded |
+| 回读核对 | `releases/tags/v1.3.0`、`releases/latest`、程序自带 `_fetch_release_info()` 三遍 | draft=false、assets=1、尺寸一致、latest=v1.3.0、程序读到的 tag/资产名/正文都对 |
+
+**二、踩到的坑**
+
+- **拼上传地址写成 `"$up?name=..."` 直接报 URI 解析失败**：PowerShell 把 `$up?` 当成变量名的一部分（`?` 在双引号里照样会被并进变量名解析），拼出来的串不是 URL，报 `Invalid URI: The hostname could not be parsed`。改成 `'{0}?name=video-compare-tool-v1.3.0.exe' -f $up` 才通。上传类接口，**名字与 URL 拼完先回显再发**。
+- **凭据从系统凭据管理器现取**：`git credential fill` 拿 host=github.com 的 token，只在进程内传给请求头，不落文件、不进仓库（临时 txt 用完删）。所以没有"token 写哪"的问题，也不用装 gh。
+- **上传中途被打断过一次**：第一次调用被新消息掐断，我按"不确定是否已生效"先回读 `assets` 数，确认是 0 再重传，不盲重。写操作被打断必须先看状态。
+
+**三、边界（别把这次当成闭环验过）**
+
+本地程序已经是 1.3.0，所以这台机器上点检查更新只会说「已是最新」；`_fetch_release_info()` 能拿到新版说明只证明**读**的链路通。真正的「弹更新内容 → 下载 → 临时批处理替换 → 重启」整链路，要等 1.4.0 才第一次真跑。发这一版的价值是把 latest 从 v1.0.0 挪到新版本，让下次有可验证的前提。
+
+**四、仍未做**
+
+1. 1.4.0 时复验整条自更新链路（含下载镜像兜底与替换重启）。
+2. 真·拖拽入窗（`tkinterdnd2`，会加打包依赖）。
+3. 选父目录按子文件夹批量拼接（老账）。
+4. 队列落盘（跨次保留）。
+
+**五、沉淀**
+
+- **发版后按"程序会看到什么"回读，而不是看 HTTP 状态**：201 只说明请求被接受，latest 指向、资产名、体积、说明正文都得逐项对。
+- **只有 `draft=false` + `prerelease=false` 才是 `latest`**：程序读的是 `/releases/latest`，之前 v1.1.0 / v1.2.0 没发，别的机器就永远"已是最新"。
+- **URL 拼接一律用 `-f` 格式串**，别把变量和 `?` 直接贴在一起。
