@@ -30,12 +30,13 @@ _NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import glob
 import urllib.request
 import urllib.error
+import webbrowser
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 APP_TITLE = "视频合成 · 对比 / 拼接 / 提亮 工具"
 # 版本号单一真源：源码、打包文件名、更新比对都引用这一处。
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 REPO_OWNER = "ZhoCooper"
 REPO_NAME = "video-compare-tool"
 RELEASE_API = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest"
@@ -57,6 +58,25 @@ HISTORY_LIMIT_CHOICES = ("8", "12", "20", "30")
 HISTORY_LIMIT_DEFAULT = "12"
 # 启动自动检查更新的延迟：先把界面画完、控件就绪，再联网，别让网络拖慢启动。
 AUTO_CHECK_DELAY_MS = 3000
+
+# 更新日志（单一真源）：新版本加在最前面，界面「设置 → 查看更新日志」和更新弹窗的兜底内容
+# 都读这一处，别在文档里再抄一份条目正文（文档只说明"日志维护在这里"）。
+CHANGELOG = (
+    ("1.2.0", (
+        "检查更新发现新版本时，弹窗里直接显示该版本的更新内容（优先用 Release 说明，没填就用这里的日志）",
+        "新增「更新日志」：设置页可离线查看每个版本改了什么",
+    )),
+    ("1.1.0", (
+        "路径框加下拉栏：点 ▾ 弹出输入栏 + 历史路径清单，边打字边过滤、回车或单击填入",
+        "启动 3 秒后自动检查更新，无新版 / 网络不通只写日志不弹窗；设置页可关掉",
+        "新增「设置」页：自动检查开关、路径历史保留条数与清空、配置文件位置",
+    )),
+    ("1.0.0", (
+        "首个可用版本：上下对比 / 叠片、顺序拼接、暗场提亮三页",
+        "编码器自动 / CPU / NVENC 三档，NVENC 走恒定 QP（qp = CRF-1）",
+        "配置记忆；检查更新 + 下载 + 临时批处理替换重启",
+    )),
+)
 
 # 源码运行时的 ffmpeg 候选目录：不写死本机用户名 / 软件安装路径。
 # 打包版 ffmpeg/ffprobe 由 spec 内置（见 resource_base_dir）；源码运行时按顺序找：
@@ -472,6 +492,39 @@ def venc_args(enc, crf, fps_s=None):
     return args
 
 
+def _md_to_plain(text):
+    """Release 说明是 Markdown：抹掉加粗 / 行内代码 / 标题井号标记，保留分行与列表。
+
+    只做"看着干净"这一层的清理，不引第三方 Markdown 渲染库——弹窗里能读明白就够了，
+    为一份说明多背一个依赖不值得。
+    """
+    out = []
+    for line in (text or "").replace("\r\n", "\n").split("\n"):
+        s = line.replace("**", "").replace("__", "").replace("`", "")
+        s = re.sub(r"^\s*#{1,6}\s*", "", s)
+        out.append(s.rstrip())
+    return "\n".join(out).strip()
+
+
+def changelog_items(ver):
+    """取某个版本在本程序更新日志里的条目（更新弹窗在 Release 没写说明时兜底）。"""
+    key = str(ver or "").strip().lstrip("vV")
+    for v, items in CHANGELOG:
+        if v == key:
+            return list(items)
+    return []
+
+
+def changelog_text():
+    """把 CHANGELOG 拼成可读文本，标出当前版本。"""
+    lines = []
+    for v, items in CHANGELOG:
+        lines.append(f"v{v}" + ("    ← 当前版本" if v == APP_VERSION else ""))
+        lines.extend(f"  · {it}" for it in items)
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
 def cfg_path():
     """配置存放位置：%LOCALAPPDATA%\\视频合成工具\\config.json。
 
@@ -731,6 +784,78 @@ class PathCombo(ttk.Frame):
             w = None
         if w is None:
             self.close()
+
+
+class NotesDialog(tk.Toplevel):
+    """带可滚动正文的小弹窗：显示"发现新版本"的更新内容，也复用给更新日志。
+
+    为什么不用 messagebox：它不能滚动，Release 说明长一点就被截断，也塞不下"打开 Release"
+    这类额外的按钮。外观尽量沿用系统弹窗那种老实样子（白底、底部按钮、Esc/关闭即取消），
+    不为了好看另造一套皮肤。
+    """
+
+    def __init__(self, master, title, headline, notes, buttons=(), width=600, height=420):
+        super().__init__(master)
+        self.title(title)
+        self.transient(master)
+        self.result = None
+
+        wrap = ttk.Frame(self, padding=(14, 12))
+        wrap.pack(fill="both", expand=True)
+
+        head = ttk.Frame(wrap)
+        head.pack(fill="x", pady=(0, 8))
+        ttk.Label(head, text="⬆", font=("Segoe UI", 16), foreground="#0a6fc2").pack(
+            side="left", padx=(2, 10), anchor="n")
+        ttk.Label(head, text=headline, font=("Microsoft YaHei", 10, "bold"),
+                  wraplength=width - 110, justify="left").pack(side="left", anchor="w")
+
+        body = ttk.Frame(wrap)
+        body.pack(fill="both", expand=True)
+        self.text = tk.Text(body, wrap="word", borderwidth=1, relief="solid",
+                            font=("Microsoft YaHei", 9), background="#fbfbfb",
+                            padx=8, pady=6)
+        sb = ttk.Scrollbar(body, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=sb.set)
+        self.text.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.text.insert("1.0", notes or "（没有更新说明）")
+        self.text.configure(state="disabled")
+
+        foot = ttk.Frame(wrap)
+        foot.pack(fill="x", pady=(10, 0))
+        for text, value in buttons:
+            ttk.Button(foot, text=text, command=lambda v=value: self._done(v)).pack(
+                side="right", padx=(6, 0))
+
+        self.protocol("WM_DELETE_WINDOW", lambda: self._done(None))
+        self.bind("<Escape>", lambda e: self._done(None))
+        self.geometry(f"{width}x{height}")
+        # 居中到主窗口上，别开在屏幕角落。
+        # 注意：位置要跟尺寸写在同一条 geometry 里——窗口还没映射时只给 "+x+y"
+        # 会把尺寸留成 1x1，弹出来是个小方块。
+        self.update_idletasks()
+        try:
+            x = master.winfo_rootx() + max(0, (master.winfo_width() - width) // 2)
+            y = master.winfo_rooty() + max(0, (master.winfo_height() - height) // 3)
+            self.geometry(f"{width}x{height}+{x}+{y}")
+        except tk.TclError:
+            pass
+
+    def _done(self, value):
+        self.result = value
+        self.destroy()
+
+
+def ask_notes(master, title, headline, notes, buttons=(), width=600, height=420):
+    """同步弹出一个正文对话框，返回被点按钮的 value（关窗口 / Esc 返回 None）。"""
+    dlg = NotesDialog(master, title, headline, notes, buttons, width, height)
+    try:
+        dlg.grab_set()
+    except tk.TclError:
+        pass
+    master.wait_window(dlg)
+    return dlg.result
 
 
 class App(tk.Tk):
@@ -1353,8 +1478,10 @@ class App(tk.Tk):
                             "自动替换仅在打包后的 exe 生效，源码运行只能提示去 Release 手动下载。",
                   foreground="gray", wraplength=740).grid(
             row=1, column=0, sticky="w", padx=8, pady=(0, 6))
-        ttk.Label(upd, text=f"当前版本：v{APP_VERSION}").grid(
-            row=2, column=0, sticky="w", padx=8, pady=(0, 8))
+        vrow = ttk.Frame(upd)
+        vrow.grid(row=2, column=0, sticky="w", padx=8, pady=(0, 8))
+        ttk.Label(vrow, text=f"当前版本：v{APP_VERSION}").pack(side="left", padx=(0, 12))
+        ttk.Button(vrow, text="查看更新日志", command=self._show_changelog).pack(side="left")
 
         hist = ttk.LabelFrame(frm, text="路径历史（各路径框下拉里的记录）")
         hist.grid(row=1, column=0, sticky="ew", **pad)
@@ -1380,6 +1507,11 @@ class App(tk.Tk):
             anchor="w", padx=8, pady=(0, 8))
         ttk.Label(frm, text="编码器、各页目录、提亮档位等仍随各自控件自动记住，不需要在这里再设一遍。",
                   foreground="gray", wraplength=740).grid(row=3, column=0, sticky="w", padx=12, pady=(0, 8))
+
+    def _show_changelog(self):
+        """设置页：离线看各版本改了什么（内容来自源码顶部 CHANGELOG，不联网）。"""
+        ask_notes(self, "更新日志", f"更新日志（当前 v{APP_VERSION}）",
+                  changelog_text(), [("关闭", "ok")], width=640, height=440)
 
     def _locate_ffmpeg(self):
         ff = find_ffmpeg()
@@ -1606,6 +1738,7 @@ class App(tk.Tk):
             asset_url = (exe_asset or {}).get("browser_download_url") or ""
             asset_size = int((exe_asset or {}).get("size") or 0)
             latest_url = data.get("html_url") or RELEASES_URL
+            body = (data.get("body") or "").strip()   # Release 说明 = 这个版本的更新内容
             if not latest:
                 self._ui_call(lambda: self._after_check("info",
                     "未读取到版本信息，可到 Release 页面查看：\n" + RELEASES_URL, silent))
@@ -1616,7 +1749,7 @@ class App(tk.Tk):
                 self._ui_call(lambda: self._after_check("info",
                     f"有新版本 {latest}，但未找到可下载的 exe 资产。\n手动下载：\n" + latest_url, silent))
             else:
-                self._ui_call(lambda: self._prompt_update(latest, asset_url, asset_size))
+                self._ui_call(lambda: self._prompt_update(latest, asset_url, asset_size, body))
         except urllib.error.HTTPError as e:
             if e.code == 403:
                 self._ui_call(lambda: self._after_check("warning",
@@ -1644,21 +1777,42 @@ class App(tk.Tk):
         else:
             messagebox.showwarning("检查更新", msg)
 
-    def _prompt_update(self, latest, asset_url, asset_size):
-        """主线程：有新版，询问是否下载并自动更新。
+    def _prompt_update(self, latest, asset_url, asset_size, body=""):
+        """主线程：有新版，弹窗里连同更新内容一起问是否下载。
 
-        启动自动检查发现新版时也走这里——该打断的只有"真有新版"这一种情况。
+        更新内容优先用 Release 说明（发版时写的那份），没写就退回本程序 CHANGELOG 里
+        同版本的条目，两者都没有才提示去 Release 页面看——不让弹窗空着让人猜。
+        启动自动检查发现新版时也走这里：该打断的只有"真有新版"这一种情况。
         """
         self._checking = False
         if self.btn_check.winfo_exists():
             self.btn_check.configure(state="normal", text="检查更新")
         self.log_msg(f"[更新] 发现新版本 {latest}（当前 v{APP_VERSION}）")
-        msg = (f"有新版本 {latest}\n当前版本 v{APP_VERSION}\n\n"
-               "是否下载并自动更新？更新完成后程序会退出并重启到新版本。")
-        if messagebox.askyesno("发现新版本", msg):
+
+        notes = _md_to_plain(body)
+        if not notes:
+            items = changelog_items(latest)
+            if items:
+                notes = "更新内容：\n" + "\n".join("  · " + it for it in items)
+            else:
+                notes = "这个版本没有填写更新说明，可点「打开 Release 页面」查看，或手动下载。"
+        head = f"发现新版本 {latest}（当前 v{APP_VERSION}）\n更新完成后程序会退出并重启到新版本。"
+        r = ask_notes(self, "发现新版本", head, notes,
+                      [("立即下载并更新", "ok"),
+                       ("稍后", "later"),
+                       ("打开 Release 页面", "page")])
+        if r == "page":
+            try:
+                webbrowser.open(RELEASES_URL)
+            except Exception:
+                pass
+            r = "later"
+        if r == "ok":
             self._start_download_update(latest, asset_url, asset_size)
-        else:
+        elif r == "later":
             messagebox.showinfo("暂不更新", f"最新版本 {latest}\n手动下载：\n" + RELEASES_URL)
+        else:
+            self.log_msg("[更新] 已关掉更新提示，本次不更新")
 
     def _start_download_update(self, latest, asset_url, asset_size):
         self._updating = True
