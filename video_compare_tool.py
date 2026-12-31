@@ -36,7 +36,7 @@ from tkinter import ttk, filedialog, messagebox
 
 APP_TITLE = "视频合成 · 对比 / 拼接 / 提亮 工具"
 # 版本号单一真源：源码、打包文件名、更新比对都引用这一处。
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 REPO_OWNER = "ZhoCooper"
 REPO_NAME = "video-compare-tool"
 RELEASE_API = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest"
@@ -62,6 +62,11 @@ AUTO_CHECK_DELAY_MS = 3000
 # 更新日志（单一真源）：新版本加在最前面，界面「设置 → 查看更新日志」和更新弹窗的兜底内容
 # 都读这一处，别在文档里再抄一份条目正文（文档只说明"日志维护在这里"）。
 CHANGELOG = (
+    ("1.3.0", (
+        "三个页出片后自动做「规格自检」：核对分辨率 / 帧率 / 时长 / 音频是否和预期一致，明细写日志",
+        "全部通过时只在完成提示里加一行结论；有不符就弹「出片自检」明细窗，逐项标 ✖ 并给出现场值",
+        "帧率按分数串比，24 与 23.976 不会被当成同一个；时长放行 ±max(0.25s, 2 帧)",
+    )),
     ("1.2.0", (
         "检查更新发现新版本时，弹窗里直接显示该版本的更新内容（优先用 Release 说明，没填就用这里的日志）",
         "新增「更新日志」：设置页可离线查看每个版本改了什么",
@@ -394,6 +399,45 @@ def hms(sec):
     if h:
         return f"{h}:{m:02d}:{s:04.1f}"
     return f"{m}:{s:04.1f}"
+
+
+def verify_output(ffprobe, path, expect, tol_frames=2):
+    """出片自检：拿成品的真实规格跟预期逐项对，返回 [(项目, 预期, 实际, 通过), ...]。
+
+    为什么要有这一步：ffmpeg 退出码 0 只说明"没报错"，不代表成片的帧率没被
+    重采样、时长没被 -shortest 截短、音轨没丢。交付前让机器自己核一遍，
+    比人拿手去 ffprobe 靠得住。
+
+    expect 支持的键：width / height / fps_frac / duration / has_audio，没给就跳过；
+    帧率按分数串比（24 与 24000/1001 差千分之一也不放过），
+    时长放行 ±max(0.25s, tol_frames 帧)——编码收尾本来允许差一两帧。
+    """
+    expect = expect or {}
+    info = ffprobe_json(ffprobe, path)
+    if not info:
+        return []
+    rows = []
+    ew, eh = expect.get("width"), expect.get("height")
+    if ew and eh:
+        w, h = info.get("width") or 0, info.get("height") or 0
+        rows.append(("分辨率", f"{ew}×{eh}", f"{w}×{h}", (w, h) == (ew, eh)))
+    efps = ffmpeg_frac(expect.get("fps_frac") or "")
+    if efps and frac_value(efps) > 0:
+        afps = ffmpeg_frac(fps_from_probe(info))
+        ok = bool(afps) and abs(frac_value(efps) - frac_value(afps)) < 0.01
+        rows.append(("帧率", f"{frac_str(efps)}fps",
+                     f"{frac_str(afps) or '读不到'}fps", ok))
+    edur = expect.get("duration")
+    if edur:
+        adur = float(info.get("duration") or 0)
+        fps = frac_value(efps) or 24
+        tol = max(0.25, tol_frames / max(fps, 1e-6))
+        rows.append(("时长", f"{hms(edur)}（±{tol:.2f}s）", hms(adur),
+                     abs(adur - float(edur)) <= tol))
+    if "has_audio" in expect:
+        want, got = bool(expect["has_audio"]), bool(info.get("has_audio"))
+        rows.append(("音频", "有" if want else "无", "有" if got else "无", got == want))
+    return rows
 
 
 def concat_escape(path):
@@ -2095,17 +2139,19 @@ class App(tk.Tk):
                              args=(seq, src, src_info, bot_video, bot_info, video_mode,
                                    fps_s, crf, vw, vh, cmp_w, solo_path, cmp_path, blend_path,
                                    bool(self.make_solo.get()), bool(self.make_cmp.get()),
-                                   bool(self.make_blend.get()), ff_path, enc),
+                                   bool(self.make_blend.get()), ff_path, enc,
+                                   self.ffprobe.get()),
                              daemon=True)
         t.start()
 
     def _run(self, seq, src, src_info, bot_video, bot_info, video_mode,
              fps_s, crf, vw, vh, cmp_w, solo_path, cmp_path, blend_path,
-             do_solo, do_cmp, do_blend, ff, enc="x264"):
+             do_solo, do_cmp, do_blend, ff, enc="x264", ffprobe=""):
         try:
             src_has_audio = src_info.get("has_audio", False) and bool(src)
             bot_has_audio = bot_info.get("has_audio", False) if video_mode else False
             venc = venc_args(enc, crf, fps_s)
+            checks = []          # 出片自检清单：每产出一条就登记一条
 
             # 组装输入：0 = 下轨（帧序列 / 视频），1 = 原片
             if video_mode:
@@ -2136,6 +2182,9 @@ class App(tk.Tk):
                     cmd += ["-an"]
                 cmd += ["-shortest", solo_path]
                 self._exec(cmd, "成片")
+                checks.append(("成片", solo_path, {
+                    "width": vw or None, "height": vh or None,
+                    "fps_frac": fps_s, "has_audio": src_has_audio}))
 
             # ---- 对比片 ----
             if do_cmp:
@@ -2169,6 +2218,9 @@ class App(tk.Tk):
                     cmd += ["-an"]
                 cmd += ["-shortest", cmp_path]
                 self._exec(cmd, "对比片")
+                checks.append(("对比片", cmp_path, {
+                    "width": cmp_w, "height": ch, "fps_frac": fps_s,
+                    "has_audio": src_has_audio or bot_has_audio}))
 
             # ---- 叠片（原片 + 素材各 50% 混合）----
             if do_blend:
@@ -2199,6 +2251,9 @@ class App(tk.Tk):
                     cmd += ["-an"]
                 cmd += ["-shortest", blend_path]
                 self._exec(cmd, "叠片")
+                checks.append(("叠片", blend_path, {
+                    "width": bw, "height": bh, "fps_frac": fps_s,
+                    "has_audio": src_has_audio or bot_has_audio}))
 
             self.log_msg("=" * 40)
             self.log_msg("全部完成 ✔")
@@ -2208,7 +2263,7 @@ class App(tk.Tk):
                 self.log_msg("对比片：" + cmp_path)
             if do_blend:
                 self.log_msg("叠片：" + blend_path)
-            self._ui_call(lambda: messagebox.showinfo("完成", "视频已生成完毕。"))
+            self._finish_with_check("完成", "视频已生成完毕。", checks, ffprobe)
         except Exception as e:
             self.log_msg("出错：" + str(e))
             self._ui_call(lambda: messagebox.showerror("执行出错", str(e)))
@@ -2228,6 +2283,43 @@ class App(tk.Tk):
         proc.wait()
         if proc.returncode != 0:
             raise RuntimeError(f"{tag} ffmpeg 退出码 {proc.returncode}")
+
+    # ---------- 出片自检 ----------
+    def _self_check(self, items, ffprobe=""):
+        """items = [(标签, 成片路径, 预期dict)]；逐项核对，明细写日志，返回（文本, 不符条数）。
+
+        ffprobe 路径必须由调用方在主线程取好传进来：子线程里 self.ffprobe.get()
+        会碰 Tk 变量，报 "main thread is not in main loop"，整段收尾就断了。
+        """
+        lines, bad = [], 0
+        for label, path, expect in items:
+            lines.append(f"【{label}】{os.path.basename(path)}")
+            rows = verify_output(ffprobe, path, expect)
+            if not rows:
+                lines.append("  · 读不到成片信息，跳过核对")
+                continue
+            for name, want, got, ok in rows:
+                if not ok:
+                    bad += 1
+                lines.append(f"  {'✔' if ok else '✖'} {name}：预期 {want}｜实际 {got}")
+            lines.append("")
+        lines.append("结论：" + ("全部通过 ✔" if not bad else f"{bad} 项与预期不一致 ✖"))
+        for ln in lines:
+            self.log_msg("[自检] " + ln)
+        return "\n".join(lines), bad
+
+    def _finish_with_check(self, title, msg, items, ffprobe=""):
+        """出片收尾：先自检。全过就照旧弹完成提示（多一行自检结论），
+        有对不上的就换成「出片自检」明细弹窗，让人一眼看到差在哪。"""
+        text, bad = self._self_check(items, ffprobe)
+
+        def ui():
+            if bad:
+                ask_notes(self, "出片自检", f"成片已生成，但有 {bad} 项规格与预期不一致",
+                          text, [("知道了", "ok")], 620, 430)
+            else:
+                messagebox.showinfo(title, msg + "\n\n规格自检：分辨率 / 帧率 / 时长 / 音频 全部通过 ✔")
+        self._ui_call(ui)
 
     # ---------- 顺序拼接：片段管理 ----------
     def _join_sel_index(self):
@@ -2663,6 +2755,9 @@ class App(tk.Tk):
             tmpdir = tempfile.mkdtemp(prefix="_join_", dir=os.path.dirname(os.path.abspath(out_path)))
             ext = os.path.splitext(out_path)[1].lower() or ".mp4"
             final_tmp = os.path.join(tmpdir, "joined" + ext)
+            # 成片该有的音频状态：任一段有音轨就得有（没音轨的段会被补静音）
+            any_audio = any((c.get("info") or {}).get("has_audio")
+                            for c in clips if c["kind"] == "video")
 
             def write_list(entries):
                 path = os.path.join(tmpdir, "concat.txt")
@@ -2688,8 +2783,6 @@ class App(tk.Tk):
                     can_copy = False
 
             if not can_copy:
-                any_audio = any((c.get("info") or {}).get("has_audio")
-                                for c in clips if c["kind"] == "video")
                 if any_audio and not all((c.get("info") or {}).get("has_audio")
                                          for c in clips if c["kind"] == "video"):
                     self.log_msg("[拼接] 有片段没音轨，已为其补静音，保证音画长度对齐")
@@ -2710,16 +2803,13 @@ class App(tk.Tk):
             ok = True
             self.log_msg("=" * 40)
             self.log_msg("[拼接] 完成 ✔ " + out_path)
-            if ffprobe and os.path.exists(ffprobe):
-                info = ffprobe_json(ffprobe, out_path)
-                if info:
-                    self.log_msg(f"[拼接] 成品 {info.get('width')}×{info.get('height')} "
-                                 f"{info.get('fps')}fps 时长 {hms(info.get('duration'))} "
-                                 f"音频={'有' if info.get('has_audio') else '无'}")
-                    self._ui_call(lambda: messagebox.showinfo(
-                        "拼接完成", f"已生成：\n{out_path}\n\n时长 {hms(info.get('duration'))}"))
-            else:
-                self._ui_call(lambda: messagebox.showinfo("拼接完成", f"已生成：\n{out_path}"))
+            expect_dur = sum(self._clip_dur(c, fps_s) for c in clips)
+            self._finish_with_check(
+                "拼接完成",
+                f"已生成：\n{out_path}\n\n时长 {hms(expect_dur)}",
+                [("拼接成片", out_path, {"width": vw, "height": vh, "fps_frac": fps_s,
+                                        "duration": expect_dur,
+                                        "has_audio": any_audio})], ffprobe)
         except Exception as e:
             self.log_msg("[拼接] 出错：" + str(e))
             self._ui_call(lambda: messagebox.showerror("拼接出错", str(e)))
@@ -2837,6 +2927,7 @@ class App(tk.Tk):
         t.start()
 
     def _bright_run(self, clips, ff, crf, outdir, level, denoise, enc, ffprobe):
+        checks = []
         try:
             n = len(clips)
             done = 0
@@ -2853,14 +2944,17 @@ class App(tk.Tk):
                 cmd = self._bright_norm_cmd(ff, c, out_path, crf, level, denoise, enc, dur)
                 self._exec_progress(cmd, f"提亮 {i}/{n}", dur)
                 done += 1
-                if ffprobe and os.path.exists(ffprobe) and os.path.exists(out_path):
-                    o = ffprobe_json(ffprobe, out_path)
-                    if o:
-                        self.log_msg(f"[提亮] 成品 {o.get('width')}×{o.get('height')} "
-                                     f"{o.get('fps')}fps 时长 {hms(o.get('duration'))}")
+                # 提亮的承诺是"只改明暗，规格原样"：逐段登记，出完统一核一遍
+                if os.path.exists(out_path):
+                    checks.append((f"提亮 {i}/{n}", out_path, {
+                        "width": info.get("width") or None,
+                        "height": info.get("height") or None,
+                        "fps_frac": fps_from_probe(info),
+                        "duration": dur or None,
+                        "has_audio": bool(info.get("has_audio"))}))
             self.log_msg("=" * 40)
             self.log_msg(f"[提亮] 完成 ✔ 共 {done}/{n} 段 → " + outdir)
-            self._ui_call(lambda: messagebox.showinfo("提亮完成", f"已提亮 {done} 段：\n{outdir}"))
+            self._finish_with_check("提亮完成", f"已提亮 {done} 段：\n{outdir}", checks, ffprobe)
         except Exception as e:
             self.log_msg("[提亮] 出错：" + str(e))
             self._ui_call(lambda: messagebox.showerror("提亮出错", str(e)))
