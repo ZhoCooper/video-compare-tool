@@ -26,7 +26,7 @@ import glob
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-APP_TITLE = "视频合成 · 上下对比 / 顺序拼接 工具"
+APP_TITLE = "视频合成 · 对比 / 拼接 / 提亮 工具"
 VIDEO_EXTS = (".mp4", ".mkv", ".avi", ".mov", ".flv", ".wmv", ".ts")
 IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tiff")
 
@@ -444,6 +444,9 @@ class App(tk.Tk):
         self.bright_denoise = tk.BooleanVar(value=True)
         self.bright_crf = tk.StringVar(value="18")
         self.bright_running = False
+        self._preview_busy = False
+        self._preview_img = None           # PhotoImage 引用，防被 GC 回收
+        self._preview_tmp = ""
 
         self.running = False
         self._syncing = False
@@ -785,6 +788,7 @@ class App(tk.Tk):
         ttk.Button(bar, text="添加视频…", command=self.bright_add_videos).pack(side="left", padx=2)
         ttk.Button(bar, text="移除", command=self.bright_remove).pack(side="left", padx=2)
         ttk.Button(bar, text="清空", command=self.bright_clear).pack(side="left", padx=2)
+        ttk.Button(bar, text="预览抽帧", command=self.bright_preview).pack(side="left", padx=2)
 
         # 输出目录
         ttk.Label(frm, text="输出保存到：").grid(row=3, column=0, sticky="w", **pad)
@@ -816,8 +820,15 @@ class App(tk.Tk):
                   foreground="gray", wraplength=760).grid(
             row=2, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 4))
 
+        # 预览对照区：左原片帧 / 右提亮帧，满意档位再批量转
+        prevf = ttk.LabelFrame(frm, text="预览（选中片段的中间帧：左原片 / 右提亮；换档位或降噪后重新点「预览抽帧」）")
+        prevf.grid(row=5, column=0, columnspan=2, sticky="ew", **pad)
+        self.bright_preview_label = ttk.Label(prevf, text="（选中一段后点「预览抽帧」出对照帧）",
+                                              foreground="gray", anchor="center")
+        self.bright_preview_label.pack(padx=6, pady=6)
+
         self.bright_btn = ttk.Button(frm, text="开 始 提 亮", command=self.bright_start)
-        self.bright_btn.grid(row=5, column=0, columnspan=2, sticky="ew", padx=6, pady=10)
+        self.bright_btn.grid(row=6, column=0, columnspan=2, sticky="ew", padx=6, pady=10)
 
     def _locate_ffmpeg(self):
         ff = find_ffmpeg()
@@ -1932,18 +1943,106 @@ class App(tk.Tk):
     def _bright_finish(self):
         self.bright_btn.configure(state="normal")
 
+    def bright_preview(self):
+        """选中一段，抽中间帧出「原片 / 提亮」对照图，满意档位再批量转。"""
+        if self._preview_busy or self.bright_running:
+            return
+        sel = self.bright_tree.selection()
+        if not sel:
+            messagebox.showwarning("提示", "请先在列表里选中要预览的片段")
+            return
+        i = int(sel[0]) - 1
+        if not (0 <= i < len(self.bright_clips)):
+            return
+        ff = self.ffmpeg.get()
+        if not ff or not os.path.exists(ff):
+            messagebox.showerror("缺少 ffmpeg", "请先指定 ffmpeg.exe 路径")
+            return
+        level = self.bright_level.get()
+        if level not in BRIGHT_LEVELS:
+            messagebox.showerror("参数错误", "提亮档位无效，请重新选择")
+            return
+        clip = self.bright_clips[i]
+        dur = float((clip.get("info") or {}).get("duration") or 0)
+        seek = max(0.1, dur / 2) if dur > 0 else 0.1
+        denoise = self.bright_denoise.get()
+        self._preview_busy = True
+        t = threading.Thread(target=self._bright_preview_run,
+                             args=(clip, ff, level, denoise, seek), daemon=True)
+        t.start()
+
+    def _bright_preview_run(self, clip, ff, level, denoise, seek):
+        tmp = ""
+        try:
+            tmp = tempfile.mkdtemp(prefix="_bright_preview_")
+            self._preview_tmp = tmp
+            raw = os.path.join(tmp, "raw.png")
+            bright = os.path.join(tmp, "bright.png")
+            compare = os.path.join(tmp, "compare.png")
+            base_vf = "scale=320:-2:flags=lanczos,setsar=1"
+            bright_vf = ",".join(self._bright_filter_parts(level, denoise)) + "," + base_vf
+
+            # 左：原片帧；右：按当前档位提亮后的帧
+            self._run_preview_frame(ff, clip["path"], seek, raw, base_vf)
+            self._run_preview_frame(ff, clip["path"], seek, bright, bright_vf)
+            # 并排合成对照图
+            cmd = [ff, "-y", "-hide_banner", "-i", raw, "-i", bright,
+                   "-filter_complex", "[0:v][1:v]hstack=inputs=2[v]",
+                   "-map", "[v]", "-frames:v", "1", compare]
+            self.log_msg(" ".join('"%s"' % c if " " in c else c for c in cmd))
+            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", creationflags=_NO_WIN)
+            if r.returncode != 0:
+                tail = "\n".join([l for l in (r.stderr or "").splitlines() if l.strip()][-6:])
+                raise RuntimeError(f"对照图合成失败：{tail}")
+            self.log_msg(f"[提亮预览] 对照帧已生成（档位「{level}」"
+                         f"，{'降噪开' if denoise else '降噪关'}）")
+            self._ui_call(lambda: self._show_preview(compare))
+        except Exception as e:
+            self.log_msg("[提亮预览] 出错：" + str(e))
+            self._ui_call(lambda: messagebox.showerror("预览出错", str(e)))
+        finally:
+            self._preview_busy = False
+
+    def _run_preview_frame(self, ff, path, seek, out_png, vf):
+        cmd = [ff, "-y", "-hide_banner", "-ss", f"{seek:.3f}", "-i", path,
+               "-frames:v", "1", "-vf", vf, out_png]
+        self.log_msg(" ".join('"%s"' % c if " " in c else c for c in cmd))
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", creationflags=_NO_WIN)
+        if r.returncode != 0:
+            tail = "\n".join([l for l in (r.stderr or "").splitlines() if l.strip()][-6:])
+            raise RuntimeError(f"抽帧失败：{tail}")
+
+    def _show_preview(self, png):
+        try:
+            self._preview_img = tk.PhotoImage(file=png)
+            self.bright_preview_label.configure(image=self._preview_img, text="")
+        except Exception as e:
+            self.bright_preview_label.configure(image="", text=f"预览图载入失败：{e}")
+
+    def _bright_filter_parts(self, level, denoise):
+        """提亮视觉滤镜部件（降噪 → curves 抬黑场 → eq 调对比/伽马/亮度）。
+
+        成品命令与抽帧预览共用这一份，避免滤镜参数复制两处；不含帧率规整与像素格式。
+        """
+        L = BRIGHT_LEVELS[level]
+        parts = []
+        if denoise:
+            parts.append(f"hqdn3d={L['denoise']}")
+        parts += [
+            f"curves=all={L['curve']}",
+            f"eq=contrast={L['contrast']}:gamma={L['gamma']}:brightness={L['brightness']}:saturation=1.0",
+        ]
+        return parts
+
     def _bright_norm_cmd(self, ff, clip, out_path, crf, level, denoise, enc, dur=0):
         """把一段视频提亮成成品：保持原分辨率 / 帧率，只改画面明暗，音频原样保留。"""
         info = clip.get("info") or {}
         fps_s = ffmpeg_frac(fps_from_probe(info)) or "24"
         has_a = bool(info.get("has_audio"))
-        L = BRIGHT_LEVELS[level]
-        vparts = []
-        if denoise:
-            vparts.append(f"hqdn3d={L['denoise']}")
+        vparts = self._bright_filter_parts(level, denoise)
         vparts += [
-            f"curves=all={L['curve']}",
-            f"eq=contrast={L['contrast']}:gamma={L['gamma']}:brightness={L['brightness']}:saturation=1.0",
             f"fps={fps_s}", f"setpts=N/({fps_s}*TB)", "setsar=1", "format=yuv420p",
         ]
         cmd = [ff, "-y", "-hide_banner", "-i", clip["path"]]
