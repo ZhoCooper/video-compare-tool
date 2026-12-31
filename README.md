@@ -6,7 +6,7 @@
 
 ## 下载现成 exe
 
-不想装 Python、不想自己打包的话，直接去 [Releases](../../releases) 下最新一版的 exe（约 67 MB，ffmpeg / ffprobe 已内置），双击就能用。
+不想装 Python、不想自己打包的话，直接去 [Releases](../../releases) 下最新一版的 exe（约 70 MB，ffmpeg / ffprobe 已内置），双击就能用。
 
 资产文件名是 `video-compare-tool-v1.0.0.exe` 这种英文名——GitHub 的 Release 不接受中文资产名（传上去会被静默改成 `default.exe`），所以二进制用英文名、下到本地想叫什么都行。
 

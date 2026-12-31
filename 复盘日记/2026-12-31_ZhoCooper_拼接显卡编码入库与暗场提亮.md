@@ -157,12 +157,20 @@ Release 遇到一个不显然的限制：**中文资产名会被静默改成 `de
 - **远端补救（A 方案）**：tag 强推重指到干净 main HEAD（`9af0434`），保留 Release 页面、不再引用旧代码。核验：远端 HEAD / main / tag 三者同 hash，新 tag 链敏感词 0 命中、作者邮箱全部 noreply，旧 commit 已无任何远端 ref 引用。
 - **边界**：本地删引用与 gc 不能强制 GitHub 服务端回收旧对象；后台 gc 之前，旧 commit 用旧 hash 直访可能还残留一段时间，要彻底抹除需走 GitHub 后台处理。
 
+**续记：按当前 main 重打单文件 exe**
+
+隐私清理与文档对齐后，按当前 main 重新打包了本地 exe（源码业务逻辑本轮未改）：
+
+- **打包**：spec 用相对路径收集 ffmpeg/ffprobe（6.1.1 essentials，含 NVENC），PyInstaller `--clean` 单文件窗口程序，产物 `dist\视频合成工具.exe`（约 70.3 MB），已复制到根目录本地副本。两个 ff 二进制与 exe 均在 `.gitignore` 排除范围，不进仓库。
+- **验证**：`py_compile` 通过；探针构造 App 不起 mainloop，三页签齐全、默认编码器 / 分辨率 / 提亮档 / 降噪 / CRF 与源码一致；exe Start-Process 启动 6 秒存活不闪退；toc 确认 ffmpeg/ffprobe 已作为 BINARY 收进包；lavfi 压暗片走 hqdn3d→curves→eq 链路编码成功，整帧卡死（24 帧=1.0s），YAVG 122.1→185.5 提亮生效。warn 里缺失的都是 POSIX 模块，Windows 上不需要。
+- **遗留**：Release 上传与英文资产名版本号还没做；仓库内无版本号常量，资产名按 `video-compare-tool-v<版本>.exe` 随上传时再定。
+
 ---
 
 ## 仍未做（按优先级）
 
 1. **选父目录按子文件夹批量拼接**：目前只能手动多选列表，整目录树批量归并还没做。
-2. **新版 exe 打包 / Release 流程化**：`435be5d` 之后未重打包；要分发时再走 PyInstaller，资产名用英文。
+2. **Release 上传 / 英文资产名版本号**：本地新 exe 已按当前 main 打包；Release 网页端上传、版本号命名（仓库内无版本常量）还没做。
 3. **跨分辨率 / 跨帧率的 `-c copy` 路径实测**：copy 分支假设各段同一套参数；真有工程中途改过分辨率会退回重编码，重编码耗时没量过。
 4. **GPU 解码已证伪不做**：实测硬解相对软解配 NVENC 无收益，不为解码加硬件加速。
 
