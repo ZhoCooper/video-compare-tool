@@ -526,6 +526,7 @@ class App(tk.Tk):
             self.bright_level.set(br["level"])
         if "denoise" in br:
             self.bright_denoise.set(bool(br["denoise"]))
+        self._sync_level_btn_state(self.bright_level.get())
         if restored or self.enc.get() != ENC_MODES[0]:
             self.log_msg(f"[配置] 已沿用上次设置（编码器：{self.enc.get()}"
                          + (f"；路径：{'、'.join(restored)}" if restored else "") + "）")
@@ -803,8 +804,11 @@ class App(tk.Tk):
         param.grid(row=4, column=0, columnspan=2, sticky="ew", **pad)
 
         ttk.Label(param, text="提亮档位：").grid(row=0, column=0, sticky="w", padx=6, pady=6)
-        ttk.Combobox(param, textvariable=self.bright_level, width=14, state="readonly",
-                     values=BRIGHT_LEVEL_NAMES).grid(row=0, column=1, sticky="w", padx=6)
+        lv_cb = ttk.Combobox(param, textvariable=self.bright_level, width=14, state="readonly",
+                             values=BRIGHT_LEVEL_NAMES)
+        lv_cb.grid(row=0, column=1, sticky="w", padx=6)
+        lv_cb.bind("<<ComboboxSelected>>",
+                   lambda e: self._sync_level_btn_state(self.bright_level.get()))
         ttk.Checkbutton(param, text="提亮前先降噪（压住被放大的暗场噪点）",
                         variable=self.bright_denoise).grid(row=0, column=2, columnspan=2, sticky="w", padx=6)
 
@@ -821,8 +825,17 @@ class App(tk.Tk):
             row=2, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 4))
 
         # 预览对照区：左原片帧 / 右提亮帧，满意档位再批量转
-        prevf = ttk.LabelFrame(frm, text="预览（选中片段的中间帧：左原片 / 右提亮；换档位或降噪后重新点「预览抽帧」）")
+        prevf = ttk.LabelFrame(frm, text="预览（选中片段的中间帧：左原片 / 右提亮；点下方档位按钮直接换档对照）")
         prevf.grid(row=5, column=0, columnspan=2, sticky="ew", **pad)
+        levelbar = ttk.Frame(prevf)
+        levelbar.pack(fill="x", padx=6, pady=(6, 0))
+        ttk.Label(levelbar, text="档位快切：").pack(side="left", padx=(0, 2))
+        self._bright_level_btns = {}
+        for name in BRIGHT_LEVEL_NAMES:
+            b = ttk.Button(levelbar, text=name, width=10,
+                           command=lambda n=name: self._bright_preview_level(n))
+            b.pack(side="left", padx=2)
+            self._bright_level_btns[name] = b
         self.bright_preview_label = ttk.Label(prevf, text="（选中一段后点「预览抽帧」出对照帧）",
                                               foreground="gray", anchor="center")
         self.bright_preview_label.pack(padx=6, pady=6)
@@ -1943,8 +1956,8 @@ class App(tk.Tk):
     def _bright_finish(self):
         self.bright_btn.configure(state="normal")
 
-    def bright_preview(self):
-        """选中一段，抽中间帧出「原片 / 提亮」对照图，满意档位再批量转。"""
+    def bright_preview(self, level=None):
+        """选中一段，抽中间帧出「原片 / 提亮」对照图；level 指定档位，缺省用下拉框当前档。"""
         if self._preview_busy or self.bright_running:
             return
         sel = self.bright_tree.selection()
@@ -1958,10 +1971,15 @@ class App(tk.Tk):
         if not ff or not os.path.exists(ff):
             messagebox.showerror("缺少 ffmpeg", "请先指定 ffmpeg.exe 路径")
             return
-        level = self.bright_level.get()
+        if level is None:
+            level = self.bright_level.get()
+        else:
+            # 档位快切按钮：同步下拉框，批量转码沿用刚预览的这一档
+            self.bright_level.set(level)
         if level not in BRIGHT_LEVELS:
             messagebox.showerror("参数错误", "提亮档位无效，请重新选择")
             return
+        self._sync_level_btn_state(level)
         clip = self.bright_clips[i]
         dur = float((clip.get("info") or {}).get("duration") or 0)
         seek = max(0.1, dur / 2) if dur > 0 else 0.1
@@ -1970,6 +1988,15 @@ class App(tk.Tk):
         t = threading.Thread(target=self._bright_preview_run,
                              args=(clip, ff, level, denoise, seek), daemon=True)
         t.start()
+
+    def _bright_preview_level(self, level):
+        """预览区档位快切按钮：直接按指定档位出对照，不用回下拉框重选。"""
+        self.bright_preview(level=level)
+
+    def _sync_level_btn_state(self, level):
+        """预览区档位按钮高亮当前档（● 前缀），其余还原。"""
+        for name, b in self._bright_level_btns.items():
+            b.configure(text=("● " + name) if name == level else name)
 
     def _bright_preview_run(self, clip, ff, level, denoise, seek):
         tmp = ""
