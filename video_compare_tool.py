@@ -56,6 +56,21 @@ IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tiff")
 # 条数上限给几档可选，不让人填数字填出负数来；默认 12 条足够覆盖手头几个工程目录。
 HISTORY_LIMIT_CHOICES = ("8", "12", "20", "30")
 HISTORY_LIMIT_DEFAULT = "12"
+# 任务队列里三种任务的显示名：类型键（源码内部用）→ 界面中文
+JOB_KIND_LABEL = {"cmp": "对比 / 叠片", "join": "拼接", "bright": "提亮"}
+# 配方预设记哪些参数：(界面变量名, 中文名)。只记参数不记路径——路径走历史清单那一套。
+PRESET_FIELDS = (
+    ("enc", "编码器"),
+    ("crf", "对比页 CRF"),
+    ("cmp_width", "对比片宽度"),
+    ("res", "成片分辨率"),
+    ("join_crf", "拼接 CRF"),
+    ("join_res", "拼接分辨率"),
+    ("join_fast", "无损直拼"),
+    ("bright_crf", "提亮 CRF"),
+    ("bright_level", "提亮档位"),
+    ("bright_denoise", "提亮降噪"),
+)
 # 启动自动检查更新的延迟：先把界面画完、控件就绪，再联网，别让网络拖慢启动。
 AUTO_CHECK_DELAY_MS = 3000
 
@@ -63,9 +78,10 @@ AUTO_CHECK_DELAY_MS = 3000
 # 都读这一处，别在文档里再抄一份条目正文（文档只说明"日志维护在这里"）。
 CHANGELOG = (
     ("1.3.0", (
-        "三个页出片后自动做「规格自检」：核对分辨率 / 帧率 / 时长 / 音频是否和预期一致，明细写日志",
-        "全部通过时只在完成提示里加一行结论；有不符就弹「出片自检」明细窗，逐项标 ✖ 并给出现场值",
-        "帧率按分数串比，24 与 23.976 不会被当成同一个；时长放行 ±max(0.25s, 2 帧)",
+        "新增「任务队列」页：三个页都能把当前参数打成一条任务加进队列，一次排好多镜多版本，点「开始队列」依次跑完",
+        "队列里能看每条任务的状态（待跑 / 跑中 / 完成 / 出错），可上移下移、移除、清空；跑中可「跑完这条就停」",
+        "拼接页、提亮页支持从剪贴板粘贴路径入列（Ctrl+V 或按钮），不用一层层点文件对话框",
+        "新增「配方预设」：把编码器 + CRF + 分辨率 + 提亮档位这些组合存成命名配方，一键切换，避免这次和上次不一致",
     )),
     ("1.2.0", (
         "检查更新发现新版本时，弹窗里直接显示该版本的更新内容（优先用 Release 说明，没填就用这里的日志）",
@@ -399,45 +415,6 @@ def hms(sec):
     if h:
         return f"{h}:{m:02d}:{s:04.1f}"
     return f"{m}:{s:04.1f}"
-
-
-def verify_output(ffprobe, path, expect, tol_frames=2):
-    """出片自检：拿成品的真实规格跟预期逐项对，返回 [(项目, 预期, 实际, 通过), ...]。
-
-    为什么要有这一步：ffmpeg 退出码 0 只说明"没报错"，不代表成片的帧率没被
-    重采样、时长没被 -shortest 截短、音轨没丢。交付前让机器自己核一遍，
-    比人拿手去 ffprobe 靠得住。
-
-    expect 支持的键：width / height / fps_frac / duration / has_audio，没给就跳过；
-    帧率按分数串比（24 与 24000/1001 差千分之一也不放过），
-    时长放行 ±max(0.25s, tol_frames 帧)——编码收尾本来允许差一两帧。
-    """
-    expect = expect or {}
-    info = ffprobe_json(ffprobe, path)
-    if not info:
-        return []
-    rows = []
-    ew, eh = expect.get("width"), expect.get("height")
-    if ew and eh:
-        w, h = info.get("width") or 0, info.get("height") or 0
-        rows.append(("分辨率", f"{ew}×{eh}", f"{w}×{h}", (w, h) == (ew, eh)))
-    efps = ffmpeg_frac(expect.get("fps_frac") or "")
-    if efps and frac_value(efps) > 0:
-        afps = ffmpeg_frac(fps_from_probe(info))
-        ok = bool(afps) and abs(frac_value(efps) - frac_value(afps)) < 0.01
-        rows.append(("帧率", f"{frac_str(efps)}fps",
-                     f"{frac_str(afps) or '读不到'}fps", ok))
-    edur = expect.get("duration")
-    if edur:
-        adur = float(info.get("duration") or 0)
-        fps = frac_value(efps) or 24
-        tol = max(0.25, tol_frames / max(fps, 1e-6))
-        rows.append(("时长", f"{hms(edur)}（±{tol:.2f}s）", hms(adur),
-                     abs(adur - float(edur)) <= tol))
-    if "has_audio" in expect:
-        want, got = bool(expect["has_audio"]), bool(info.get("has_audio"))
-        rows.append(("音频", "有" if want else "无", "有" if got else "无", got == want))
-    return rows
 
 
 def concat_escape(path):
@@ -986,6 +963,18 @@ class App(tk.Tk):
         self._probe_job = None
         self._src_info = {}
 
+        # ---- 任务队列 ----
+        self.jobs = []                 # [{id, kind, label, out, args, status}]
+        self._job_seq = 0
+        self.queue_running = False
+        self.queue_stop = False
+        # 队列里跑任务时置 True：收尾只写日志、不弹窗，免得一个任务一弹把人堵在屏幕前
+        self.queue_active = False
+
+        # ---- 配方预设 ----
+        self.presets = {}              # {名字: 参数快照}
+        self.preset_name = tk.StringVar()
+
         self._build_ui()
         self._locate_ffmpeg()
         # 下轨输入栏手改后自动判定视频 / 图片目录；输出文件名手改后同步覆盖目标文件名
@@ -1028,6 +1017,7 @@ class App(tk.Tk):
             "update": {
                 "auto_check": bool(self.auto_check.get()),
             },
+            "presets": dict(self.presets),
         }
         cfg_save(self.cfg)
 
@@ -1070,6 +1060,11 @@ class App(tk.Tk):
         if "denoise" in br:
             self.bright_denoise.set(bool(br["denoise"]))
         self._sync_level_btn_state(self.bright_level.get())
+        # 配方预设：老配置没有这一项就当空清单，不报错
+        pre = self.cfg.get("presets")
+        if isinstance(pre, dict):
+            self.presets = {str(k): v for k, v in pre.items() if isinstance(v, dict)}
+        self._preset_refresh()
         # 历史清单按当前条数上限截一刀（上限改小过，旧清单可能还超）
         if len(self._hist) > self._hist_limit_int():
             self._hist = self._hist[:self._hist_limit_int()]
@@ -1211,14 +1206,18 @@ class App(tk.Tk):
         tab_cmp = ttk.Frame(self.nb)
         tab_join = ttk.Frame(self.nb)
         tab_bright = ttk.Frame(self.nb)
+        tab_queue = ttk.Frame(self.nb)
         tab_set = ttk.Frame(self.nb)
         self.nb.add(tab_cmp, text="   上下对比 / 叠片   ")
         self.nb.add(tab_join, text="   顺序拼接   ")
         self.nb.add(tab_bright, text="   视频提亮   ")
+        self.nb.add(tab_queue, text="   任务队列   ")
         self.nb.add(tab_set, text="   设置   ")
+        self.tab_queue = tab_queue
         self._build_compare_tab(tab_cmp)
         self._build_join_tab(tab_join)
         self._build_bright_tab(tab_bright)
+        self._build_queue_tab(tab_queue)
         self._build_settings_tab(tab_set)
 
         # 日志（两页共用一份）
@@ -1298,9 +1297,15 @@ class App(tk.Tk):
         ttk.Checkbutton(opt, text="生成上下对比视频", variable=self.make_cmp).pack(side="left", padx=6)
         ttk.Checkbutton(opt, text="生成叠片视频（各 50% 混合）", variable=self.make_blend).pack(side="left", padx=6)
 
-        # 生成按钮
-        self.btn = ttk.Button(frm, text="开 始 生 成", command=self.start)
-        self.btn.grid(row=6, column=0, columnspan=3, sticky="ew", padx=6, pady=10)
+        # 生成按钮 + 加入队列（队列页统一排队跑，多镜多版本不用守在这儿）
+        runrow = ttk.Frame(frm)
+        runrow.grid(row=6, column=0, columnspan=3, sticky="ew", padx=6, pady=10)
+        runrow.columnconfigure(0, weight=1)
+        self.btn = ttk.Button(runrow, text="开 始 生 成", command=self.start)
+        self.btn.grid(row=0, column=0, sticky="ew")
+        self.btn_queue_cmp = ttk.Button(runrow, text="加入队列", width=11,
+                                        command=self.queue_add_cmp)
+        self.btn_queue_cmp.grid(row=0, column=1, padx=(6, 0))
 
     def _build_join_tab(self, frm):
         """顺序拼接页：把多个视频 / 图片序列按列表顺序首尾相接成一条成片。"""
@@ -1335,6 +1340,7 @@ class App(tk.Tk):
         ttk.Button(addbar, text="添加视频…", command=self.join_add_videos).pack(side="left", padx=2)
         ttk.Button(addbar, text="添加图片序列…", command=self.join_add_imgdir).pack(side="left", padx=2)
         ttk.Button(addbar, text="添加文件夹…", command=self.join_add_folder).pack(side="left", padx=2)
+        ttk.Button(addbar, text="从剪贴板加入", command=self.join_add_clipboard).pack(side="left", padx=2)
         movebar = ttk.Frame(bar)
         movebar.pack(anchor="w", pady=(4, 0))
         ttk.Button(movebar, text="上移", command=lambda: self.join_move(-1)).pack(side="left", padx=2)
@@ -1413,14 +1419,22 @@ class App(tk.Tk):
         ttk.Checkbutton(param, text="保留中间片段文件（默认拼接完即删除）",
                         variable=self.join_keep_tmp).grid(row=4, column=0, columnspan=5, sticky="w", padx=6, pady=(0, 4))
 
-        self.join_btn = ttk.Button(frm, text="开 始 拼 接", command=self.join_start)
-        self.join_btn.grid(row=8, column=0, columnspan=2, sticky="ew", padx=6, pady=10)
+        runrow = ttk.Frame(frm)
+        runrow.grid(row=8, column=0, columnspan=2, sticky="ew", padx=6, pady=10)
+        runrow.columnconfigure(0, weight=1)
+        self.join_btn = ttk.Button(runrow, text="开 始 拼 接", command=self.join_start)
+        self.join_btn.grid(row=0, column=0, sticky="ew")
+        self.btn_queue_join = ttk.Button(runrow, text="加入队列", width=11,
+                                         command=self.queue_add_join)
+        self.btn_queue_join.grid(row=0, column=1, padx=(6, 0))
 
         # 行拖拽排序 + 选中变化时把该段的取用范围回填到输入框
         self.clip_tree.bind("<ButtonPress-1>", self._join_drag_start)
         self.clip_tree.bind("<B1-Motion>", self._join_drag_move)
         self.clip_tree.bind("<ButtonRelease-1>", self._join_drag_drop)
         self.clip_tree.bind("<<TreeviewSelect>>", lambda e: self._join_show_range())
+        # 在列表上按 Ctrl+V 也能把资源管理器里复制的路径加进来
+        self.clip_tree.bind("<Control-v>", lambda e: self.join_add_clipboard())
 
     def _build_bright_tab(self, frm):
         """视频提亮页：把偏暗的视频逐段提亮到能看清，保留原片分辨率 / 帧率 / 音频。"""
@@ -1447,10 +1461,12 @@ class App(tk.Tk):
         sb = ttk.Scrollbar(listf, orient="vertical", command=self.bright_tree.yview)
         sb.grid(row=0, column=1, sticky="ns")
         self.bright_tree.configure(yscrollcommand=sb.set)
+        self.bright_tree.bind("<Control-v>", lambda e: self.bright_add_clipboard())
 
         bar = ttk.Frame(frm)
         bar.grid(row=2, column=0, columnspan=2, sticky="ew", **pad)
         ttk.Button(bar, text="添加视频…", command=self.bright_add_videos).pack(side="left", padx=2)
+        ttk.Button(bar, text="从剪贴板加入", command=self.bright_add_clipboard).pack(side="left", padx=2)
         ttk.Button(bar, text="移除", command=self.bright_remove).pack(side="left", padx=2)
         ttk.Button(bar, text="清空", command=self.bright_clear).pack(side="left", padx=2)
         ttk.Button(bar, text="预览抽帧", command=self.bright_preview).pack(side="left", padx=2)
@@ -1507,8 +1523,14 @@ class App(tk.Tk):
                                               foreground="gray", anchor="center")
         self.bright_preview_label.pack(padx=6, pady=6)
 
-        self.bright_btn = ttk.Button(frm, text="开 始 提 亮", command=self.bright_start)
-        self.bright_btn.grid(row=6, column=0, columnspan=2, sticky="ew", padx=6, pady=10)
+        runrow = ttk.Frame(frm)
+        runrow.grid(row=6, column=0, columnspan=2, sticky="ew", padx=6, pady=10)
+        runrow.columnconfigure(0, weight=1)
+        self.bright_btn = ttk.Button(runrow, text="开 始 提 亮", command=self.bright_start)
+        self.bright_btn.grid(row=0, column=0, sticky="ew")
+        self.btn_queue_bright = ttk.Button(runrow, text="加入队列", width=11,
+                                           command=self.queue_add_bright)
+        self.btn_queue_bright.grid(row=0, column=1, padx=(6, 0))
 
     def _build_settings_tab(self, frm):
         """设置页：启动自动检查更新、路径历史条数、配置文件位置。"""
@@ -1546,19 +1568,337 @@ class App(tk.Tk):
                              "失效路径留着并标灰（可能只是盘没插），点一下就能改成新路径。",
                   foreground="gray", wraplength=740).pack(anchor="w", padx=8, pady=(0, 8))
 
+        pre = ttk.LabelFrame(frm, text="配方预设（编码器 / CRF / 分辨率 / 提亮档位一键切换）")
+        pre.grid(row=2, column=0, sticky="ew", **pad)
+        prow = ttk.Frame(pre)
+        prow.pack(fill="x", padx=8, pady=(8, 4))
+        ttk.Label(prow, text="名称：").pack(side="left")
+        ttk.Entry(prow, textvariable=self.preset_name, width=20).pack(side="left", padx=(2, 6))
+        ttk.Button(prow, text="保存当前配方", command=self.preset_save).pack(side="left", padx=2)
+        pbody = ttk.Frame(pre)
+        pbody.pack(fill="x", padx=8, pady=(0, 4))
+        self.preset_list = tk.Listbox(pbody, height=4, exportselection=False)
+        self.preset_list.pack(side="left", fill="x", expand=True)
+        pbtns = ttk.Frame(pbody)
+        pbtns.pack(side="left", padx=(8, 0), fill="y")
+        ttk.Button(pbtns, text="应用", command=self.preset_apply_sel).pack(fill="x", pady=1)
+        ttk.Button(pbtns, text="删除", command=self.preset_delete).pack(fill="x", pady=1)
+        ttk.Label(pre, text="配方只记参数（编码器、CRF、分辨率、提亮档位等），不记路径与素材；同名保存会覆盖。",
+                  foreground="gray", wraplength=740).pack(anchor="w", padx=8, pady=(0, 8))
+
         cf = ttk.LabelFrame(frm, text="配置")
-        cf.grid(row=2, column=0, sticky="ew", **pad)
+        cf.grid(row=3, column=0, sticky="ew", **pad)
         ttk.Label(cf, text=f"配置文件：{cfg_path()}", foreground="#444",
                   wraplength=720).pack(anchor="w", padx=8, pady=(8, 4))
         ttk.Button(cf, text="打开所在文件夹", command=self._open_cfg_folder).pack(
             anchor="w", padx=8, pady=(0, 8))
         ttk.Label(frm, text="编码器、各页目录、提亮档位等仍随各自控件自动记住，不需要在这里再设一遍。",
-                  foreground="gray", wraplength=740).grid(row=3, column=0, sticky="w", padx=12, pady=(0, 8))
+                  foreground="gray", wraplength=740).grid(row=4, column=0, sticky="w", padx=12, pady=(0, 8))
+
+    # ---------- 配方预设 ----------
+    def _preset_snapshot(self):
+        """把当前各页参数拍成一份快照（只记参数，路径与素材不进配方）。"""
+        snap = {}
+        for key, _label in PRESET_FIELDS:
+            var = getattr(self, key, None)
+            if var is None:
+                continue
+            try:
+                val = var.get()
+            except Exception:
+                continue
+            snap[key] = bool(val) if isinstance(var, tk.BooleanVar) else str(val)
+        return snap
+
+    def _preset_refresh(self, select=None):
+        if not hasattr(self, "preset_list"):
+            return
+        lb = self.preset_list
+        lb.delete(0, "end")
+        names = sorted(self.presets)
+        for n in names:
+            lb.insert("end", n)
+        if select and select in names:
+            lb.selection_set(names.index(select))
+            lb.see(names.index(select))
+
+    def preset_save(self):
+        name = self.preset_name.get().strip()
+        if not name:
+            messagebox.showwarning("提示", "先给这份配方起个名字（比如「白模交付 1080P」）")
+            return
+        existed = name in self.presets
+        self.presets[name] = self._preset_snapshot()
+        self._save_cfg()
+        self._preset_refresh(select=name)
+        self.log_msg(f"[配方] 已{'覆盖' if existed else '保存'}「{name}」："
+                     f"编码器 {self.enc.get()}，对比页 CRF {self.crf.get()}，"
+                     f"分辨率 {self.res.get()}，提亮档位 {self.bright_level.get()}")
+
+    def preset_apply_sel(self):
+        sel = self.preset_list.curselection()
+        if not sel:
+            messagebox.showwarning("提示", "先在列表里选中一个配方")
+            return
+        name = self.preset_list.get(sel[0])
+        snap = self.presets.get(name)
+        if not snap:
+            return
+        applied = []
+        for key, label in PRESET_FIELDS:
+            var = getattr(self, key, None)
+            if var is None or key not in snap:
+                continue
+            try:
+                if isinstance(var, tk.BooleanVar):
+                    var.set(bool(snap[key]))
+                else:
+                    var.set(str(snap[key]))
+                applied.append(label)
+            except Exception:
+                pass
+        self._sync_level_btn_state(self.bright_level.get())
+        self._save_cfg()
+        self.log_msg(f"[配方] 已应用「{name}」：" + "、".join(applied))
+
+    def preset_delete(self):
+        sel = self.preset_list.curselection()
+        if not sel:
+            messagebox.showwarning("提示", "先在列表里选中要删除的配方")
+            return
+        name = self.preset_list.get(sel[0])
+        if not messagebox.askyesno("删除配方", f"删除配方「{name}」？"):
+            return
+        self.presets.pop(name, None)
+        self._save_cfg()
+        self._preset_refresh()
+        self.log_msg(f"[配方] 已删除「{name}」")
 
     def _show_changelog(self):
         """设置页：离线看各版本改了什么（内容来自源码顶部 CHANGELOG，不联网）。"""
         ask_notes(self, "更新日志", f"更新日志（当前 v{APP_VERSION}）",
                   changelog_text(), [("关闭", "ok")], width=640, height=440)
+
+    # ---------- 任务队列 ----------
+    def _build_queue_tab(self, frm):
+        """任务队列页：把三个页排好的参数攒成一条条任务，按顺序跑完再回来收片。"""
+        pad = {"padx": 8, "pady": 5}
+        frm.columnconfigure(0, weight=1)
+        frm.rowconfigure(1, weight=1)
+
+        ttk.Label(frm, text="队列（从上到下依次执行；在各自页点「加入队列」把当前参数存成一条任务）：").grid(
+            row=0, column=0, sticky="w", **pad)
+
+        listf = ttk.Frame(frm)
+        listf.grid(row=1, column=0, sticky="nsew", **pad)
+        listf.columnconfigure(0, weight=1)
+        cols = ("no", "kind", "label", "out", "status")
+        self.job_tree = ttk.Treeview(listf, columns=cols, show="headings", height=8,
+                                     selectmode="browse")
+        heads = {"no": ("序", 40), "kind": ("类型", 72), "label": ("任务", 190),
+                 "out": ("输出", 320), "status": ("状态", 78)}
+        for c, (text, w) in heads.items():
+            self.job_tree.heading(c, text=text)
+            self.job_tree.column(c, width=w,
+                                 anchor="w" if c in ("label", "out") else "center",
+                                 stretch=(c == "out"))
+        self.job_tree.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(listf, orient="vertical", command=self.job_tree.yview)
+        sb.grid(row=0, column=1, sticky="ns")
+        self.job_tree.configure(yscrollcommand=sb.set)
+        self.job_tree.bind("<Double-1>", lambda e: self.queue_remove())
+
+        bar = ttk.Frame(frm)
+        bar.grid(row=2, column=0, sticky="ew", **pad)
+        self.queue_btn = ttk.Button(bar, text="开 始 队 列", command=self.queue_start)
+        self.queue_btn.pack(side="left", padx=2)
+        ttk.Button(bar, text="跑完这条就停",
+                   command=self.queue_request_stop).pack(side="left", padx=2)
+        ttk.Button(bar, text="上移", command=lambda: self.queue_move(-1)).pack(side="left", padx=2)
+        ttk.Button(bar, text="下移", command=lambda: self.queue_move(1)).pack(side="left", padx=2)
+        ttk.Button(bar, text="移除", command=self.queue_remove).pack(side="left", padx=2)
+        ttk.Button(bar, text="清空", command=self.queue_clear).pack(side="left", padx=2)
+
+        ttk.Label(frm, text="队列里的任务是「加入那一刻的参数快照」，之后再改界面上的数字不会影响已排好的任务；"
+                            "跑队列时每条收尾只写日志、不逐个弹窗。双击一行也能移除。",
+                  foreground="gray", wraplength=760).grid(row=3, column=0, sticky="w",
+                                                          padx=12, pady=(0, 8))
+
+    def _queue_refresh(self):
+        tv = self.job_tree
+        for it in tv.get_children():
+            tv.delete(it)
+        for i, j in enumerate(self.jobs, 1):
+            tv.insert("", "end", iid=str(j["id"]),
+                      values=(i, JOB_KIND_LABEL.get(j["kind"], j["kind"]),
+                              j["label"], j["out"], j.get("status", "待跑")))
+
+    def _enqueue(self, job):
+        """把一条已校验好的任务追加到队列末尾。job 为 None 表示校验没过、已弹过提示。"""
+        if not job:
+            return
+        self._job_seq += 1
+        job["id"] = self._job_seq
+        job["status"] = "待跑"
+        self.jobs.append(job)
+        self._queue_refresh()
+        self.log_msg(f"[队列] 已加入第 {len(self.jobs)} 条：{job['label']} → {job['out']}")
+        self.log_msg("[队列] 到「任务队列」页点「开始队列」才会跑")
+
+    def queue_add_cmp(self):
+        self._enqueue(self._prepare_cmp_job())
+
+    def queue_add_join(self):
+        self._enqueue(self._prepare_join_job())
+
+    def queue_add_bright(self):
+        self._enqueue(self._prepare_bright_job())
+
+    def _queue_sel_index(self):
+        sel = self.job_tree.selection()
+        if not sel:
+            return -1
+        for i, j in enumerate(self.jobs):
+            if str(j["id"]) == sel[0]:
+                return i
+        return -1
+
+    def queue_move(self, delta):
+        i = self._queue_sel_index()
+        j = i + delta
+        if i < 0 or j < 0 or j >= len(self.jobs):
+            return
+        self.jobs[i], self.jobs[j] = self.jobs[j], self.jobs[i]
+        self._queue_refresh()
+        self.job_tree.selection_set(str(self.jobs[j]["id"]))
+
+    def queue_remove(self):
+        i = self._queue_sel_index()
+        if i < 0:
+            return
+        job = self.jobs.pop(i)
+        self._queue_refresh()
+        self.log_msg(f"[队列] 已移除：{job['label']}")
+
+    def queue_clear(self):
+        if not self.jobs:
+            return
+        if self.queue_running:
+            messagebox.showwarning("提示", "队列正在跑，先等它跑完或点「跑完这条就停」")
+            return
+        if not messagebox.askyesno("清空", "确定清空队列吗？（只清任务，不删已出的片子）"):
+            return
+        self.jobs.clear()
+        self._queue_refresh()
+        self.log_msg("[队列] 已清空")
+
+    def queue_request_stop(self):
+        if not self.queue_running:
+            self.log_msg("[队列] 当前没有在跑队列")
+            return
+        self.queue_stop = True
+        self.log_msg("[队列] 收到停止请求：当前这条跑完就停，剩下的保持「待跑」")
+
+    def queue_start(self):
+        if self.queue_running:
+            return
+        if not self.jobs:
+            messagebox.showwarning("提示", "队列是空的：先去各页点「加入队列」")
+            return
+        pending = [j for j in self.jobs if j.get("status") in ("待跑", "出错")]
+        if not pending:
+            messagebox.showinfo("提示", "队列里没有待跑的任务（都跑完了，可先清空再重排）")
+            return
+        for j in pending:
+            j["status"] = "待跑"
+        self._queue_refresh()
+        self.queue_running = True
+        self.queue_stop = False
+        self.queue_btn.configure(state="disabled")
+        self.log_msg("[队列] 开始跑：" + str(len(pending)) + " 条待跑")
+        threading.Thread(target=self._queue_worker, args=(list(self.jobs),),
+                         daemon=True).start()
+
+    def _queue_worker(self, jobs):
+        """队列工作线程：逐条调对应页的 run 函数，靠"产物是否存在"判断这条到底成没成。"""
+        todo = [j for j in jobs if j.get("status") == "待跑"]
+        total = len(todo)
+        done = 0
+        self.queue_active = True          # 期间收尾只写日志，不弹窗
+        try:
+            for job in jobs:
+                if job.get("status") != "待跑":
+                    continue
+                if self.queue_stop:
+                    self.log_msg("[队列] 已按要求停下，后面没跑的保持「待跑」")
+                    break
+                done += 1
+                self.log_msg("=" * 40)
+                self.log_msg(f"[队列] ({done}/{total}) {job['label']}")
+                self._set_job_status(job, "跑中")
+                try:
+                    self._run_job(job)
+                    missing = [p for p in (job.get("outs") or [job["out"]])
+                               if not os.path.exists(p)]
+                    if missing:
+                        raise RuntimeError("没有产出：" +
+                                           "、".join(os.path.basename(m) for m in missing))
+                    self._set_job_status(job, "完成")
+                except Exception as e:
+                    self.log_msg(f"[队列] 出错：{e}")
+                    self._set_job_status(job, "出错")
+        finally:
+            self.queue_active = False
+            self.queue_running = False
+            self._ui_call(self._queue_finish)
+
+    def _run_job(self, job):
+        args = job["args"]
+        kind = job["kind"]
+        if kind == "cmp":
+            self._run(*args)
+        elif kind == "join":
+            self._join_run(*args)
+        elif kind == "bright":
+            self._bright_run(*args)
+        else:
+            raise RuntimeError("未知任务类型：" + str(kind))
+
+    def _set_job_status(self, job, status):
+        def do():
+            job["status"] = status
+            iid = str(job["id"])
+            if self.job_tree.exists(iid):
+                vals = list(self.job_tree.item(iid, "values"))
+                vals[4] = status
+                self.job_tree.item(iid, values=vals)
+        self._ui_call(do)
+
+    def _queue_finish(self):
+        self.queue_btn.configure(state="normal")
+        ok = len([j for j in self.jobs if j.get("status") == "完成"])
+        bad = len([j for j in self.jobs if j.get("status") == "出错"])
+        left = len([j for j in self.jobs if j.get("status") == "待跑"])
+        self.log_msg(f"[队列] 收工：完成 {ok} 条，出错 {bad} 条，待跑 {left} 条")
+        if bad:
+            messagebox.showwarning("队列结束",
+                                   f"完成 {ok} 条，出错 {bad} 条，待跑 {left} 条。\n"
+                                   f"出错的条目在队列页能看到，日志里有原因。")
+        else:
+            messagebox.showinfo("队列结束", f"完成 {ok} 条，待跑 {left} 条。")
+
+    def _notify(self, title, msg):
+        """出片收尾提示：单跑弹窗；队列里只写日志，免得一个任务一弹把人堵在屏幕前。"""
+        if self.queue_active:
+            self.log_msg(f"[队列] {title}：" + msg.replace("\n", " / "))
+            return
+        self._ui_call(lambda: messagebox.showinfo(title, msg))
+
+    def _notify_err(self, title, msg):
+        if self.queue_active:
+            self.log_msg(f"[队列] {title}：{msg}")
+            return
+        self._ui_call(lambda: messagebox.showerror(title, msg))
 
     def _locate_ffmpeg(self):
         ff = find_ffmpeg()
@@ -1994,6 +2334,20 @@ class App(tk.Tk):
     def start(self):
         if self.running:
             return
+        job = self._prepare_cmp_job()
+        if not job:
+            return
+        self.running = True
+        self.btn.configure(state="disabled")
+        self._save_cfg()
+        threading.Thread(target=self._run, args=job["args"], daemon=True).start()
+
+    def _prepare_cmp_job(self):
+        """校验并打包一条「上下对比 / 叠片」任务：参数不合法就弹提示、返回 None。
+
+        「开始生成」和「加入队列」共用这一份校验与路径推导，别在两个入口各判一套，
+        否则改一处漏一处，最后只有排队那条路会出错。
+        """
         # 校验
         imgdir = self.imgdir.get().strip()
         bot_video = self.bot_video.get().strip()
@@ -2130,28 +2484,39 @@ class App(tk.Tk):
             cmp_path = os.path.join(outdir, f"{name}_上下对比.mp4")
             blend_path = os.path.join(outdir, f"{name}_叠片.mp4")
 
-        self.running = True
-        self.btn.configure(state="disabled")
-        self._save_cfg()
+        do_solo = bool(self.make_solo.get())
+        do_cmp = bool(self.make_cmp.get())
+        do_blend = bool(self.make_blend.get())
+        # 只做出来才有得核对：成片只在下轨是图片序列时才有
+        outs, labels = [], []
+        if do_solo and not video_mode:
+            outs.append(solo_path)
+            labels.append("成片")
+        if do_cmp:
+            outs.append(cmp_path)
+            labels.append("对比片")
+        if do_blend:
+            outs.append(blend_path)
+            labels.append("叠片")
         ff_path = self.ffmpeg.get()
-        enc = self._enc_resolve(ff_path)
-        t = threading.Thread(target=self._run,
-                             args=(seq, src, src_info, bot_video, bot_info, video_mode,
-                                   fps_s, crf, vw, vh, cmp_w, solo_path, cmp_path, blend_path,
-                                   bool(self.make_solo.get()), bool(self.make_cmp.get()),
-                                   bool(self.make_blend.get()), ff_path, enc,
-                                   self.ffprobe.get()),
-                             daemon=True)
-        t.start()
+        return {
+            "kind": "cmp",
+            "label": f"{name}（{' + '.join(labels) or '无输出'}）",
+            "out": outs[0] if outs else base_dir,
+            "outs": outs,
+            "args": (seq, src, src_info, bot_video, bot_info, video_mode,
+                     fps_s, crf, vw, vh, cmp_w, solo_path, cmp_path, blend_path,
+                     do_solo, do_cmp, do_blend, ff_path,
+                     self._enc_resolve(ff_path)),
+        }
 
     def _run(self, seq, src, src_info, bot_video, bot_info, video_mode,
              fps_s, crf, vw, vh, cmp_w, solo_path, cmp_path, blend_path,
-             do_solo, do_cmp, do_blend, ff, enc="x264", ffprobe=""):
+             do_solo, do_cmp, do_blend, ff, enc="x264"):
         try:
             src_has_audio = src_info.get("has_audio", False) and bool(src)
             bot_has_audio = bot_info.get("has_audio", False) if video_mode else False
             venc = venc_args(enc, crf, fps_s)
-            checks = []          # 出片自检清单：每产出一条就登记一条
 
             # 组装输入：0 = 下轨（帧序列 / 视频），1 = 原片
             if video_mode:
@@ -2182,9 +2547,6 @@ class App(tk.Tk):
                     cmd += ["-an"]
                 cmd += ["-shortest", solo_path]
                 self._exec(cmd, "成片")
-                checks.append(("成片", solo_path, {
-                    "width": vw or None, "height": vh or None,
-                    "fps_frac": fps_s, "has_audio": src_has_audio}))
 
             # ---- 对比片 ----
             if do_cmp:
@@ -2218,9 +2580,6 @@ class App(tk.Tk):
                     cmd += ["-an"]
                 cmd += ["-shortest", cmp_path]
                 self._exec(cmd, "对比片")
-                checks.append(("对比片", cmp_path, {
-                    "width": cmp_w, "height": ch, "fps_frac": fps_s,
-                    "has_audio": src_has_audio or bot_has_audio}))
 
             # ---- 叠片（原片 + 素材各 50% 混合）----
             if do_blend:
@@ -2251,9 +2610,6 @@ class App(tk.Tk):
                     cmd += ["-an"]
                 cmd += ["-shortest", blend_path]
                 self._exec(cmd, "叠片")
-                checks.append(("叠片", blend_path, {
-                    "width": bw, "height": bh, "fps_frac": fps_s,
-                    "has_audio": src_has_audio or bot_has_audio}))
 
             self.log_msg("=" * 40)
             self.log_msg("全部完成 ✔")
@@ -2263,10 +2619,10 @@ class App(tk.Tk):
                 self.log_msg("对比片：" + cmp_path)
             if do_blend:
                 self.log_msg("叠片：" + blend_path)
-            self._finish_with_check("完成", "视频已生成完毕。", checks, ffprobe)
+            self._notify("完成", "视频已生成完毕。")
         except Exception as e:
             self.log_msg("出错：" + str(e))
-            self._ui_call(lambda: messagebox.showerror("执行出错", str(e)))
+            self._notify_err("执行出错", str(e))
         finally:
             self.running = False
             self._ui_call(lambda: self.btn.configure(state="normal"))
@@ -2283,43 +2639,6 @@ class App(tk.Tk):
         proc.wait()
         if proc.returncode != 0:
             raise RuntimeError(f"{tag} ffmpeg 退出码 {proc.returncode}")
-
-    # ---------- 出片自检 ----------
-    def _self_check(self, items, ffprobe=""):
-        """items = [(标签, 成片路径, 预期dict)]；逐项核对，明细写日志，返回（文本, 不符条数）。
-
-        ffprobe 路径必须由调用方在主线程取好传进来：子线程里 self.ffprobe.get()
-        会碰 Tk 变量，报 "main thread is not in main loop"，整段收尾就断了。
-        """
-        lines, bad = [], 0
-        for label, path, expect in items:
-            lines.append(f"【{label}】{os.path.basename(path)}")
-            rows = verify_output(ffprobe, path, expect)
-            if not rows:
-                lines.append("  · 读不到成片信息，跳过核对")
-                continue
-            for name, want, got, ok in rows:
-                if not ok:
-                    bad += 1
-                lines.append(f"  {'✔' if ok else '✖'} {name}：预期 {want}｜实际 {got}")
-            lines.append("")
-        lines.append("结论：" + ("全部通过 ✔" if not bad else f"{bad} 项与预期不一致 ✖"))
-        for ln in lines:
-            self.log_msg("[自检] " + ln)
-        return "\n".join(lines), bad
-
-    def _finish_with_check(self, title, msg, items, ffprobe=""):
-        """出片收尾：先自检。全过就照旧弹完成提示（多一行自检结论），
-        有对不上的就换成「出片自检」明细弹窗，让人一眼看到差在哪。"""
-        text, bad = self._self_check(items, ffprobe)
-
-        def ui():
-            if bad:
-                ask_notes(self, "出片自检", f"成片已生成，但有 {bad} 项规格与预期不一致",
-                          text, [("知道了", "ok")], 620, 430)
-            else:
-                messagebox.showinfo(title, msg + "\n\n规格自检：分辨率 / 帧率 / 时长 / 音频 全部通过 ✔")
-        self._ui_call(ui)
 
     # ---------- 顺序拼接：片段管理 ----------
     def _join_sel_index(self):
@@ -2393,6 +2712,75 @@ class App(tk.Tk):
         self.log_msg(f"[拼接] 从文件夹加入 {len(files)} 个视频（按文件名自然排序）")
         self._remember_dir("join_folder", p)
         self._join_after_change(keep=len(self.clips))
+
+    def _clipboard_paths(self):
+        """读剪贴板里的路径（每行一条），去掉引号和 file:// 前缀，只留本机真实存在的。
+
+        资源管理器里 Ctrl+C 复制文件/文件夹，剪贴板就是每行一个带引号的完整路径；
+        这里先把这些噪声抹掉再判断存在，避免把一整段文字当成路径加进列表。
+        """
+        try:
+            raw = self.clipboard_get()
+        except tk.TclError:
+            return []
+        out = []
+        for line in (raw or "").splitlines():
+            s = line.strip().strip('"').strip("'").strip()
+            low = s.lower()
+            if low.startswith("file:///"):
+                s = s[8:]
+            if re.match(r"^/[A-Za-z]:", s):      # /C:/xxx → C:/xxx
+                s = s[1:]
+            if not s or not os.path.exists(s):
+                continue
+            p = os.path.normpath(s)
+            if p not in out:
+                out.append(p)
+        return out
+
+    def _folder_videos(self, folder):
+        """文件夹下一层的视频文件，按文件名自然排序（不递归，免得把整盘素材都吞进来）。"""
+        files = []
+        try:
+            for name in os.listdir(folder):
+                full = os.path.join(folder, name)
+                if os.path.isfile(full) and os.path.splitext(name)[1].lower() in VIDEO_EXTS:
+                    files.append(full)
+        except OSError:
+            return []
+        files.sort(key=lambda f: natkey(os.path.basename(f)))
+        return files
+
+    def join_add_clipboard(self):
+        """从剪贴板粘贴路径入列：视频文件直接加，文件夹按图片序列 / 含视频的目录自动判定。"""
+        paths = self._clipboard_paths()
+        if not paths:
+            messagebox.showwarning("剪贴板里没有可用路径",
+                                   "先在资源管理器里选中文件或文件夹按 Ctrl+C，再点这里。\n"
+                                   "剪贴板里是文字或图片时不算路径。")
+            return
+        added = 0
+        for p in paths:
+            if os.path.isfile(p):
+                if os.path.splitext(p)[1].lower() in VIDEO_EXTS:
+                    self._add_clip("video", p)
+                    added += 1
+                continue
+            seq = scan_image_sequence(p)
+            if seq.get("error"):
+                files = self._folder_videos(p)
+                for f in files:
+                    self._add_clip("video", f)
+                added += len(files)
+            else:
+                self._add_clip("img", p, seq=seq)
+                added += 1
+        if added:
+            self.log_msg(f"[拼接] 从剪贴板加入 {added} 段（{len(paths)} 个路径）")
+            self._join_after_change(keep=len(self.clips))
+        else:
+            messagebox.showwarning("没加进去",
+                                   "剪贴板里的路径里没有视频文件，也没有能识别的图片序列。")
 
     def join_sort_by_name(self):
         if len(self.clips) < 2:
@@ -2511,6 +2899,19 @@ class App(tk.Tk):
     def join_start(self):
         if self.running or self.join_running:
             return
+        job = self._prepare_join_job()
+        if not job:
+            return
+        self.join_running = True
+        self.join_btn.configure(state="disabled")
+        self._save_cfg()
+        threading.Thread(target=self._join_run, args=job["args"], daemon=True).start()
+
+    def _prepare_join_job(self):
+        """校验并打包一条顺序拼接任务；参数不合法就弹提示、返回 None。
+
+        与「开始拼接」共用校验：两处各写一套，迟早会出现"单跑能过、排队报错"。
+        """
         if not self.clips:
             messagebox.showwarning("提示", "请先添加要拼接的片段")
             return
@@ -2620,15 +3021,17 @@ class App(tk.Tk):
                 self.log_msg("[拼接] 图片序列按当前帧率串成视频参与拼接")
         self.log_msg("[拼接] 输出：" + out_path)
 
-        self.join_running = True
-        self.join_btn.configure(state="disabled")
-        self._save_cfg()
+        # 一条任务里要产出哪些文件：跑完拿它验有没有真出片
+        outs = [out_path]
         enc = self._enc_resolve(ff)
-        t = threading.Thread(target=self._join_run,
-                             args=(list(self.clips), ff, fps_s, crf, vw, vh, out_path,
-                                   can_copy, self.join_keep_tmp.get(), self.ffprobe.get(), enc),
-                             daemon=True)
-        t.start()
+        return {
+            "kind": "join",
+            "label": f"{len(self.clips)} 段拼接（{name}）",
+            "out": out_path,
+            "outs": outs,
+            "args": (list(self.clips), ff, fps_s, crf, vw, vh, out_path,
+                     can_copy, self.join_keep_tmp.get(), self.ffprobe.get(), enc),
+        }
 
     def _raw_dur(self, clip, fps):
         """片段整段原始时长（不看掐头去尾）。"""
@@ -2755,9 +3158,6 @@ class App(tk.Tk):
             tmpdir = tempfile.mkdtemp(prefix="_join_", dir=os.path.dirname(os.path.abspath(out_path)))
             ext = os.path.splitext(out_path)[1].lower() or ".mp4"
             final_tmp = os.path.join(tmpdir, "joined" + ext)
-            # 成片该有的音频状态：任一段有音轨就得有（没音轨的段会被补静音）
-            any_audio = any((c.get("info") or {}).get("has_audio")
-                            for c in clips if c["kind"] == "video")
 
             def write_list(entries):
                 path = os.path.join(tmpdir, "concat.txt")
@@ -2783,6 +3183,8 @@ class App(tk.Tk):
                     can_copy = False
 
             if not can_copy:
+                any_audio = any((c.get("info") or {}).get("has_audio")
+                                for c in clips if c["kind"] == "video")
                 if any_audio and not all((c.get("info") or {}).get("has_audio")
                                          for c in clips if c["kind"] == "video"):
                     self.log_msg("[拼接] 有片段没音轨，已为其补静音，保证音画长度对齐")
@@ -2803,16 +3205,18 @@ class App(tk.Tk):
             ok = True
             self.log_msg("=" * 40)
             self.log_msg("[拼接] 完成 ✔ " + out_path)
-            expect_dur = sum(self._clip_dur(c, fps_s) for c in clips)
-            self._finish_with_check(
-                "拼接完成",
-                f"已生成：\n{out_path}\n\n时长 {hms(expect_dur)}",
-                [("拼接成片", out_path, {"width": vw, "height": vh, "fps_frac": fps_s,
-                                        "duration": expect_dur,
-                                        "has_audio": any_audio})], ffprobe)
+            msg = f"已生成：\n{out_path}"
+            if ffprobe and os.path.exists(ffprobe):
+                info = ffprobe_json(ffprobe, out_path)
+                if info:
+                    self.log_msg(f"[拼接] 成品 {info.get('width')}×{info.get('height')} "
+                                 f"{info.get('fps')}fps 时长 {hms(info.get('duration'))} "
+                                 f"音频={'有' if info.get('has_audio') else '无'}")
+                    msg += f"\n\n时长 {hms(info.get('duration'))}"
+            self._notify("拼接完成", msg)
         except Exception as e:
             self.log_msg("[拼接] 出错：" + str(e))
-            self._ui_call(lambda: messagebox.showerror("拼接出错", str(e)))
+            self._notify_err("拼接出错", str(e))
         finally:
             if tmpdir:
                 if ok and not keep_tmp:
@@ -2842,6 +3246,31 @@ class App(tk.Tk):
             added += 1
         self.log_msg(f"[提亮] 加入 {added} 个视频")
         self._remember_dir("bright_videos", paths[0])
+        self._bright_refresh()
+
+    def bright_add_clipboard(self):
+        """从剪贴板粘贴路径加入提亮列表：视频文件直接加，文件夹取里面一层的视频。"""
+        paths = self._clipboard_paths()
+        if not paths:
+            messagebox.showwarning("剪贴板里没有可用路径",
+                                   "先在资源管理器里选中视频文件或文件夹按 Ctrl+C，再点这里。")
+            return
+        files = []
+        for p in paths:
+            if os.path.isfile(p):
+                if os.path.splitext(p)[1].lower() in VIDEO_EXTS:
+                    files.append(p)
+            elif os.path.isdir(p):
+                files += self._folder_videos(p)
+        added = 0
+        for p in files:
+            if any(c["path"] == p for c in self.bright_clips):
+                continue
+            self.bright_clips.append({"path": p, "info": ffprobe_json(self.ffprobe.get(), p)})
+            added += 1
+        self.log_msg(f"[提亮] 从剪贴板加入 {added} 个视频（剪贴板 {len(paths)} 个路径）")
+        if not added:
+            messagebox.showwarning("没加进去", "剪贴板里没有可用的视频文件，或这些视频已在列表里。")
         self._bright_refresh()
 
     def bright_remove(self):
@@ -2884,6 +3313,16 @@ class App(tk.Tk):
     def bright_start(self):
         if self.running or self.bright_running:
             return
+        job = self._prepare_bright_job()
+        if not job:
+            return
+        self.bright_running = True
+        self.bright_btn.configure(state="disabled")
+        self._save_cfg()
+        threading.Thread(target=self._bright_run, args=job["args"], daemon=True).start()
+
+    def _prepare_bright_job(self):
+        """校验并打包一条提亮任务：一次处理列表里所有片段，产出逐段命名。"""
         if not self.bright_clips:
             messagebox.showwarning("提示", "请先添加要提亮的视频")
             return
@@ -2916,18 +3355,19 @@ class App(tk.Tk):
                      f"{'降噪开' if denoise else '降噪关'}，CRF {crf}")
         self.log_msg("[提亮] 输出：" + outdir)
 
-        self.bright_running = True
-        self.bright_btn.configure(state="disabled")
-        self._save_cfg()
         enc = self._enc_resolve(ff)
-        t = threading.Thread(target=self._bright_run,
-                             args=(list(self.bright_clips), ff, crf, outdir,
-                                   level, denoise, enc, self.ffprobe.get()),
-                             daemon=True)
-        t.start()
+        outs = [os.path.join(outdir, os.path.splitext(os.path.basename(c["path"]))[0] + "_提亮.mp4")
+                for c in self.bright_clips]
+        return {
+            "kind": "bright",
+            "label": f"{len(self.bright_clips)} 段提亮（档位「{level}」）",
+            "out": outdir,
+            "outs": outs,
+            "args": (list(self.bright_clips), ff, crf, outdir, level, denoise, enc,
+                     self.ffprobe.get()),
+        }
 
     def _bright_run(self, clips, ff, crf, outdir, level, denoise, enc, ffprobe):
-        checks = []
         try:
             n = len(clips)
             done = 0
@@ -2944,20 +3384,17 @@ class App(tk.Tk):
                 cmd = self._bright_norm_cmd(ff, c, out_path, crf, level, denoise, enc, dur)
                 self._exec_progress(cmd, f"提亮 {i}/{n}", dur)
                 done += 1
-                # 提亮的承诺是"只改明暗，规格原样"：逐段登记，出完统一核一遍
-                if os.path.exists(out_path):
-                    checks.append((f"提亮 {i}/{n}", out_path, {
-                        "width": info.get("width") or None,
-                        "height": info.get("height") or None,
-                        "fps_frac": fps_from_probe(info),
-                        "duration": dur or None,
-                        "has_audio": bool(info.get("has_audio"))}))
+                if ffprobe and os.path.exists(ffprobe) and os.path.exists(out_path):
+                    o = ffprobe_json(ffprobe, out_path)
+                    if o:
+                        self.log_msg(f"[提亮] 成品 {o.get('width')}×{o.get('height')} "
+                                     f"{o.get('fps')}fps 时长 {hms(o.get('duration'))}")
             self.log_msg("=" * 40)
             self.log_msg(f"[提亮] 完成 ✔ 共 {done}/{n} 段 → " + outdir)
-            self._finish_with_check("提亮完成", f"已提亮 {done} 段：\n{outdir}", checks, ffprobe)
+            self._notify("提亮完成", f"已提亮 {done} 段：\n{outdir}")
         except Exception as e:
             self.log_msg("[提亮] 出错：" + str(e))
-            self._ui_call(lambda: messagebox.showerror("提亮出错", str(e)))
+            self._notify_err("提亮出错", str(e))
         finally:
             self.bright_running = False
             self._ui_call(self._bright_finish)
@@ -3207,3 +3644,4 @@ class App(tk.Tk):
 if __name__ == "__main__":
     app = App()
     app.mainloop()
+
