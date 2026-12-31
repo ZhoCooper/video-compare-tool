@@ -25,6 +25,7 @@
 | AGENTS.md 规范 | 硬规则、四步验证、代码规矩、坑位汇总、复盘口径 | 已落地 |
 | 预览抽帧对照 | `bright_preview` / `_bright_preview_run`，hstack 并排原片 / 提亮 | 已落地，对照图生成 |
 | 预览档位快切 | `_bright_preview_level`、`_sync_level_btn_state`，三档按钮 `●` 高亮 | 已落地，三档冒烟通过 |
+| 检查更新 | `APP_VERSION`、`parse_version`、`_on_check_update/_check_update_thread`，工具条按钮 | 已落地，API 链路实测通过 |
 
 **验证记录**：本仓库无 `tests\` 自动化目录，回归靠 §2 冒烟。本轮跑过 `py_compile` 编译检查；Tk 实例化（构造即销毁、不起 mainloop）枚举三页签、三档按钮与默认档位；lavfi 压暗测试片走预览链路三档各出一张对照图，滤镜部件串与参数表一致；提亮三档以同一压暗片 `signalstats` YAVG 为锚（轻度 123 / 标准 178 / 强力 214，输入 ≈ 11.85）。未做整包真机转码回归（按规范 exe 仅在分发时打包）。
 
@@ -157,20 +158,22 @@ Release 遇到一个不显然的限制：**中文资产名会被静默改成 `de
 - **远端补救（A 方案）**：tag 强推重指到干净 main HEAD（`9af0434`），保留 Release 页面、不再引用旧代码。核验：远端 HEAD / main / tag 三者同 hash，新 tag 链敏感词 0 命中、作者邮箱全部 noreply，旧 commit 已无任何远端 ref 引用。
 - **边界**：本地删引用与 gc 不能强制 GitHub 服务端回收旧对象；后台 gc 之前，旧 commit 用旧 hash 直访可能还残留一段时间，要彻底抹除需走 GitHub 后台处理。
 
-**续记：按当前 main 重打单文件 exe**
+**续记：新增检查更新，按当前 main 重打 v1.0.0 exe**
 
-隐私清理与文档对齐后，按当前 main 重新打包了本地 exe（源码业务逻辑本轮未改）：
+新增了「检查更新」，并按当前 main 重新打包；版本沿用 v1.0.0，不升版。
 
-- **打包**：spec 用相对路径收集 ffmpeg/ffprobe（6.1.1 essentials，含 NVENC），PyInstaller `--clean` 单文件窗口程序，产物 `dist\视频合成工具.exe`（约 70.3 MB），已复制到根目录本地副本。两个 ff 二进制与 exe 均在 `.gitignore` 排除范围，不进仓库。
-- **验证**：`py_compile` 通过；探针构造 App 不起 mainloop，三页签齐全、默认编码器 / 分辨率 / 提亮档 / 降噪 / CRF 与源码一致；exe Start-Process 启动 6 秒存活不闪退；toc 确认 ffmpeg/ffprobe 已作为 BINARY 收进包；lavfi 压暗片走 hqdn3d→curves→eq 链路编码成功，整帧卡死（24 帧=1.0s），YAVG 122.1→185.5 提亮生效。warn 里缺失的都是 POSIX 模块，Windows 上不需要。
-- **遗留**：Release 上传与英文资产名版本号还没做；仓库内无版本号常量，资产名按 `video-compare-tool-v<版本>.exe` 随上传时再定。
+- **版本单一真源**：`APP_VERSION = "1.0.0"` 放顶部常量区，源码、打包文件名、更新比对都引用这一处，不另写第二份。
+- **检查更新**：工具条左侧显示版本号、右侧「检查更新」按钮；`_on_check_update` 起后台线程，`_check_update_thread` 用标准库 urllib 请求 GitHub Release latest API（带 User-Agent、6 秒超时），`parse_version` 把版本拆成整数三元组比大小；结果经 `_ui_call` 回主线程，`_after_check` 恢复按钮再弹提示。有新版给版本号和下载地址，网络不通 / JSON 缺失静默降级到警告，不抛错、不卡界面；程序只做比对和跳转，不自动下载安装。
+- **验证**：`py_compile` 通过；探针实例化三页签齐全、按钮与版本号正确；`parse_version` 五个用例（相等 / 更小 / v 前缀 / 1.10>1.9 / 1.2>1.1）全过；真实 API 返回 v1.0.0，本地相等判为已是最新；exe Start-Process 启动 6 秒存活不闪退。
+- **打包**：spec 相对路径收 ffmpeg/ffprobe 6.1.1（含 NVENC），PyInstaller `--clean` 单文件窗口程序，产物约 70.9 MB；根目录中文副本与英文资产 `video-compare-tool-v1.0.0.exe` 均已生成。exe 与 ff 二进制在 gitignore 范围，不进仓库。
+- **遗留**：Release 网页端上传、用新英文资产替换旧 v1.0.0 资产还没做。
 
 ---
 
 ## 仍未做（按优先级）
 
 1. **选父目录按子文件夹批量拼接**：目前只能手动多选列表，整目录树批量归并还没做。
-2. **Release 上传 / 英文资产名版本号**：本地新 exe 已按当前 main 打包；Release 网页端上传、版本号命名（仓库内无版本常量）还没做。
+2. **Release 上传替换旧资产**：本地 exe 与英文资产 `video-compare-tool-v1.0.0.exe` 已备好；Release 网页端上传、替换旧 v1.0.0 资产还没做。
 3. **跨分辨率 / 跨帧率的 `-c copy` 路径实测**：copy 分支假设各段同一套参数；真有工程中途改过分辨率会退回重编码，重编码耗时没量过。
 4. **GPU 解码已证伪不做**：实测硬解相对软解配 NVENC 无收益，不为解码加硬件加速。
 
@@ -187,3 +190,4 @@ Release 遇到一个不显然的限制：**中文资产名会被静默改成 `de
 - 新页签尽量复用既有基础设施：编码器探测、帧率分数串、整帧卡死、配置存取、子线程回主线程，不另起一套写法。
 - **公开前隐私排查分两层**：当前文件清一遍还不够，历史 blob 和提交元数据里的旧路径、个人邮箱必须靠重写历史抹除；改当前文件去不掉历史残留，先备份分支再强推。
 - **重写历史后要扫远端全部 refs**：只重写 `main` 不够，`git ls-remote origin` 把 branches、tags、PR 引用都列出来逐个扫；旧 tag 仍会挂着带隐私的旧 commit，公开后照样从 Release 页漏出去。
+- **更新检查放子线程并静默降级**：网络请求不卡界面，结果回主线程弹框；版本号只存一处常量，远端取不到、格式不对一律按「无新版 / 失败」处理，不抛错打断使用。

@@ -23,10 +23,17 @@ import json
 # Windows 下子进程不弹控制台黑窗（后台静默运行）
 _NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import glob
+import urllib.request
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 APP_TITLE = "视频合成 · 对比 / 拼接 / 提亮 工具"
+# 版本号单一真源：源码、打包文件名、更新比对都引用这一处。
+APP_VERSION = "1.0.0"
+REPO_OWNER = "ZhoCooper"
+REPO_NAME = "video-compare-tool"
+RELEASE_API = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest"
+RELEASES_URL = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/releases"
 VIDEO_EXTS = (".mp4", ".mkv", ".avi", ".mov", ".flv", ".wmv", ".ts")
 IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tiff")
 
@@ -65,6 +72,19 @@ def find_ffmpeg(manual=""):
     if p:
         return p
     return ""
+
+
+def parse_version(ver):
+    """把 'v1.0.0' / '1.0' 拆成可比较的整数三元组，缺段补 0；非数字段忽略。"""
+    ver = (ver or "").strip().lstrip("vV")
+    parts = re.split(r"[.+-]", ver)
+    out = []
+    for p in parts:
+        num = re.sub(r"\D", "", p)
+        out.append(int(num) if num else 0)
+    while len(out) < 3:
+        out.append(0)
+    return tuple(out[:3])
 
 
 def fps_rate(fps):
@@ -551,6 +571,13 @@ class App(tk.Tk):
         root = ttk.Frame(self)
         root.pack(fill="both", expand=True, padx=10, pady=(10, 6))
 
+        # 顶部工具条：版本号 + 检查更新
+        bar = ttk.Frame(root)
+        bar.pack(fill="x", pady=(0, 6))
+        ttk.Label(bar, text=f"v{APP_VERSION}", foreground="gray").pack(side="left")
+        self.btn_check = ttk.Button(bar, text="检查更新", command=self._on_check_update)
+        self.btn_check.pack(side="right")
+
         self.nb = ttk.Notebook(root)
         self.nb.pack(fill="both", expand=True)
         tab_cmp = ttk.Frame(self.nb)
@@ -1008,6 +1035,47 @@ class App(tk.Tk):
     # ---------- 日志 ----------
     def log_msg(self, msg):
         self._queue.put(msg)
+
+    # ---------- 检查更新 ----------
+    def _on_check_update(self):
+        """主线程入口：起后台线程查最新 Release，避免网络阻塞界面。"""
+        if getattr(self, "_checking", False):
+            return
+        self._checking = True
+        self.btn_check.configure(state="disabled", text="检查中…")
+        threading.Thread(target=self._check_update_thread, daemon=True).start()
+
+    def _check_update_thread(self):
+        """子线程请求 GitHub API；网络 / 解析异常一律静默降级，不抛错不卡界面。"""
+        try:
+            req = urllib.request.Request(
+                RELEASE_API,
+                headers={"User-Agent": f"{REPO_NAME}/{APP_VERSION}"},
+            )
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            latest = (data.get("tag_name") or "").strip()
+            latest_url = data.get("html_url") or RELEASES_URL
+            if not latest:
+                note = "未读取到版本信息，可到 Release 页面查看：\n" + RELEASES_URL
+                self._ui_call(lambda: self._after_check("info", note))
+            elif parse_version(latest) > parse_version(APP_VERSION):
+                msg = f"当前版本 v{APP_VERSION}\n最新版本 {latest}\n\n下载地址：\n{latest_url}"
+                self._ui_call(lambda: self._after_check("info", msg))
+            else:
+                self._ui_call(lambda: self._after_check("info", f"当前 v{APP_VERSION} 已是最新版本。"))
+        except Exception:
+            note = "检查更新失败：网络不通或暂时无法访问 GitHub。\n可手动打开：\n" + RELEASES_URL
+            self._ui_call(lambda: self._after_check("warning", note))
+
+    def _after_check(self, kind, msg):
+        """主线程收尾：恢复按钮，再按结果弹提示。"""
+        self._checking = False
+        self.btn_check.configure(state="normal", text="检查更新")
+        if kind == "info":
+            messagebox.showinfo("检查更新", msg)
+        else:
+            messagebox.showwarning("检查更新", msg)
 
     def _ui_call(self, fn):
         """把回调丢回主线程执行：子线程里碰 Tk 会报 main thread is not in main loop。"""
