@@ -25,6 +25,7 @@ import time
 _NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import glob
 import urllib.request
+import urllib.error
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -130,9 +131,41 @@ def _system_proxies():
     return proxies
 
 
-# 统一 opener：检查更新 / 下载更新都走它，保证系统代理被带上。
-_UPDATE_OPENER = urllib.request.build_opener(
+# 带系统代理的 opener：下载更新走它（本机下载经代理更稳）。
+_PROXY_OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler(_system_proxies()))
+# 直连 opener：不带任何代理。API 经代理出口被 GitHub 匿名限流(403)时回退直连。
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# 下载沿用旧名，避免改动下载链路。
+_UPDATE_OPENER = _PROXY_OPENER
+
+
+def _fetch_release_info():
+    """请求 Release latest：先代理 opener，失败再回退直连 opener，任一成功即返回 dict。
+
+    代理出口 IP 可能被 GitHub 匿名限流(403)，此时直连往往仍能通；每个 opener 内部
+    对偶发 TLS EOF / 超时重试 2 次，403 限流不重试直接换下一个 opener；都失败抛出最后异常。
+    """
+    last_err = None
+    for opener in (_PROXY_OPENER, _DIRECT_OPENER):
+        for attempt in range(1, 3):
+            # 每个 opener / 重试都新建 Request，避免被上一条链路的 403 响应污染。
+            req = urllib.request.Request(
+                RELEASE_API, headers={"User-Agent": f"{REPO_NAME}/{APP_VERSION}"})
+            try:
+                with opener.open(req, timeout=15) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                last_err = e
+                if e.code == 403:
+                    break  # 限流，换另一条链路，重试无益
+                if attempt < 2:
+                    time.sleep(2)
+            except Exception as e:
+                last_err = e
+                if attempt < 2:
+                    time.sleep(2)
+    raise last_err
 
 
 def _download_candidates(asset_url):
@@ -1102,12 +1135,13 @@ class App(tk.Tk):
         threading.Thread(target=self._check_update_thread, daemon=True).start()
 
     def _check_update_thread(self):
-        """子线程查最新 Release；网络 / 解析异常一律降级，不抛错不卡界面。"""
+        """子线程查最新 Release；网络 / 解析异常一律降级，不抛错不卡界面。
+
+        代理 opener 被限流(403)时由 `_fetch_release_info` 自动回退直连；
+        仍失败再区分限流与连接错误提示。
+        """
         try:
-            req = urllib.request.Request(
-                RELEASE_API, headers={"User-Agent": f"{REPO_NAME}/{APP_VERSION}"})
-            with _UPDATE_OPENER.open(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            data = _fetch_release_info()
             latest = (data.get("tag_name") or "").strip()
             assets = data.get("assets") or []
             exe_asset = next(
@@ -1125,6 +1159,13 @@ class App(tk.Tk):
                     f"有新版本 {latest}，但未找到可下载的 exe 资产。\n手动下载：\n" + latest_url))
             else:
                 self._ui_call(lambda: self._prompt_update(latest, asset_url, asset_size))
+        except urllib.error.HTTPError as e:
+            if e.code == 403:
+                self._ui_call(lambda: self._after_check("warning",
+                    "GitHub 接口限流（匿名访问次数用完），请稍等几分钟再试，或手动打开：\n" + RELEASES_URL))
+            else:
+                self._ui_call(lambda: self._after_check("warning",
+                    f"检查更新失败（HTTP {e.code}），可手动打开：\n" + RELEASES_URL))
         except Exception:
             self._ui_call(lambda: self._after_check("warning",
                 "检查更新失败：网络不通或暂时无法访问 GitHub。\n可手动打开：\n" + RELEASES_URL))
