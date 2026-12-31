@@ -19,6 +19,7 @@ import threading
 import subprocess
 import queue
 import json
+import time
 
 # Windows 下子进程不弹控制台黑窗（后台静默运行）
 _NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -85,6 +86,45 @@ def parse_version(ver):
     while len(out) < 3:
         out.append(0)
     return tuple(out[:3])
+
+
+def _system_proxies():
+    """合并环境变量代理与 Windows 注册表(IE)系统代理，返回 {scheme: proxy_url}。
+
+    裸 urlopen 的默认代理探测在环境变量被占用时会漏读注册表系统代理，
+    导致直连 GitHub 超时；这里统一把两边都兜一遍，读不到就回退直连。
+    """
+    proxies = dict(urllib.request.getproxies())
+    try:
+        import winreg
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                             r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        enable, _ = winreg.QueryValueEx(key, "ProxyEnable")
+        server, _ = winreg.QueryValueEx(key, "ProxyServer")
+        winreg.CloseKey(key)
+        if enable and server:
+            server = str(server).strip()
+            if "=" not in server:
+                url = server if "://" in server else "http://" + server
+                proxies.setdefault("http", url)
+                proxies.setdefault("https", url)
+            else:
+                for pair in server.split(";"):
+                    if "=" in pair:
+                        scheme, addr = pair.split("=", 1)
+                        addr = addr.strip()
+                        if addr:
+                            if "://" not in addr:
+                                addr = "http://" + addr
+                            proxies[scheme.strip().lower()] = addr
+    except OSError:
+        pass
+    return proxies
+
+
+# 统一 opener：检查更新 / 下载更新都走它，保证系统代理被带上。
+_UPDATE_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler(_system_proxies()))
 
 
 def fps_rate(fps):
@@ -1050,7 +1090,7 @@ class App(tk.Tk):
         try:
             req = urllib.request.Request(
                 RELEASE_API, headers={"User-Agent": f"{REPO_NAME}/{APP_VERSION}"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with _UPDATE_OPENER.open(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             latest = (data.get("tag_name") or "").strip()
             assets = data.get("assets") or []
@@ -1103,34 +1143,47 @@ class App(tk.Tk):
             args=(latest, asset_url, asset_size, staging), daemon=True).start()
 
     def _download_update_thread(self, latest, asset_url, asset_size, staging):
-        """子线程流式下载新 exe；先写 .tmp，校验大小通过再改名 .exe，半成品不动旧程序。"""
+        """子线程流式下载新 exe；先写 .tmp，校验大小通过再改名 .exe，半成品不动旧程序。
+
+        GitHub 经代理偶发 TLS 中断 / 断流，下载最多重试 3 次；每次失败清掉半成品，
+        三次都失败才走失败提示，当前程序保持不动。
+        """
         final = staging[:-4] + ".exe"
-        try:
-            req = urllib.request.Request(asset_url, headers={"User-Agent": f"{REPO_NAME}/{APP_VERSION}"})
-            with urllib.request.urlopen(req, timeout=30) as resp, open(staging, "wb") as f:
-                total = int(resp.headers.get("Content-Length") or asset_size or 0)
-                done = 0
-                while True:
-                    chunk = resp.read(256 * 1024)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    done += len(chunk)
-                    pct = f"{done * 100 // total}%" if total else "..."
-                    self._ui_call(lambda p=pct: self.btn_check.configure(text=f"下载中 {p}"))
-            if asset_size and os.path.getsize(staging) != asset_size:
-                raise RuntimeError("下载文件大小与发布资产不符")
-            if os.path.exists(final):
-                os.remove(final)
-            os.rename(staging, final)
-            self._ui_call(lambda: self._confirm_apply_update(latest, final))
-        except Exception as e:
-            if os.path.exists(staging):
-                try:
-                    os.remove(staging)
-                except OSError:
-                    pass
-            self._ui_call(lambda: self._on_update_fail(str(e)))
+        last_err = None
+        for attempt in range(1, 4):
+            try:
+                req = urllib.request.Request(
+                    asset_url, headers={"User-Agent": f"{REPO_NAME}/{APP_VERSION}"})
+                with _UPDATE_OPENER.open(req, timeout=30) as resp, open(staging, "wb") as f:
+                    total = int(resp.headers.get("Content-Length") or asset_size or 0)
+                    done = 0
+                    while True:
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        done += len(chunk)
+                        pct = f"{done * 100 // total}%" if total else "..."
+                        self._ui_call(lambda p=pct: self.btn_check.configure(text=f"下载中 {p}"))
+                if asset_size and os.path.getsize(staging) != asset_size:
+                    raise RuntimeError("下载文件大小与发布资产不符")
+                break
+            except Exception as e:
+                last_err = e
+                if os.path.exists(staging):
+                    try:
+                        os.remove(staging)
+                    except OSError:
+                        pass
+                if attempt < 3:
+                    time.sleep(4)
+        else:
+            self._ui_call(lambda: self._on_update_fail(str(last_err)))
+            return
+        if os.path.exists(final):
+            os.remove(final)
+        os.rename(staging, final)
+        self._ui_call(lambda: self._confirm_apply_update(latest, final))
 
     def _confirm_apply_update(self, latest, final):
         """主线程：下载完成，确认是否现在重启替换；取消则保留暂存件。"""
