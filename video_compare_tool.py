@@ -9,6 +9,10 @@
 
 「顺序拼接」页：把多个视频 / 图片序列按列表顺序首尾相接成一条成片，
 参数一致时无损直拼，不一致时先统一规格再拼。
+
+「设置」页：启动是否自动检查更新、路径历史保留条数、配置位置。
+各路径框统一用可下拉的 PathCombo：点 ▾ 弹出浮层，里面能一边打字一边收窄历史路径，
+省掉每次翻文件对话框；历史存在 config.json，跟着 _save_cfg / _restore_cfg 走。
 """
 import os
 import re
@@ -31,7 +35,7 @@ from tkinter import ttk, filedialog, messagebox
 
 APP_TITLE = "视频合成 · 对比 / 拼接 / 提亮 工具"
 # 版本号单一真源：源码、打包文件名、更新比对都引用这一处。
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 REPO_OWNER = "ZhoCooper"
 REPO_NAME = "video-compare-tool"
 RELEASE_API = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest"
@@ -46,6 +50,13 @@ RELEASE_DOWNLOAD_MIRRORS = (
 )
 VIDEO_EXTS = (".mp4", ".mkv", ".avi", ".mov", ".flv", ".wmv", ".ts")
 IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tiff")
+
+# 路径历史：各路径框下拉里共用的"最近用过的路径"清单，存 config.json。
+# 条数上限给几档可选，不让人填数字填出负数来；默认 12 条足够覆盖手头几个工程目录。
+HISTORY_LIMIT_CHOICES = ("8", "12", "20", "30")
+HISTORY_LIMIT_DEFAULT = "12"
+# 启动自动检查更新的延迟：先把界面画完、控件就绪，再联网，别让网络拖慢启动。
+AUTO_CHECK_DELAY_MS = 3000
 
 # 源码运行时的 ffmpeg 候选目录：不写死本机用户名 / 软件安装路径。
 # 打包版 ffmpeg/ffprobe 由 spec 内置（见 resource_base_dir）；源码运行时按顺序找：
@@ -493,6 +504,235 @@ def cfg_save(d):
         return False
 
 
+class PathCombo(ttk.Frame):
+    """路径框 + 下拉浮层：浮层里有输入栏和历史路径清单，边打字边收窄。
+
+    为什么不用 ttk.Combobox：Combobox 的下拉只是一份固定候选，既不能在下拉里边打字
+    过滤，也会把条目截成一行；这里用 Toplevel 自绘浮层，行为跟编辑器"最近打开的目录"
+    一样——点 ▾ 弹、输入即过滤、回车或单击即填入、Esc 或点别处即关。
+
+    参数：
+      var        —— 绑定的 StringVar（真正被各页读的值）
+      history    —— 取历史清单的函数，返回 ["路径", ...]（最近的排前面）
+      on_commit  —— 填入某个路径后的回调（记历史、保存配置用它）
+    """
+
+    def __init__(self, master, var, history, on_commit):
+        super().__init__(master)
+        self.var = var
+        self._history_get = history
+        self._on_commit = on_commit
+        self._pop = None            # 浮层 Toplevel，None 表示没开
+        self._listbox = None
+        self._filter = None
+        self._rows = []             # 浮层当前显示的路径，与列表行一一对应
+        self._bind_click = None
+        self._bind_cfg = None
+
+        self.columnconfigure(0, weight=1)
+        self.entry = ttk.Entry(self, textvariable=var)
+        self.entry.grid(row=0, column=0, sticky="ew")
+        self.btn = ttk.Button(self, text="▾", width=2, command=self.toggle)
+        self.btn.grid(row=0, column=1, padx=(2, 0), sticky="ns")
+        # 双击 / ↓ 也能开，照顾不爱摸鼠标找小三角的习惯
+        self.entry.bind("<Double-Button-1>", lambda e: self.open())
+        self.entry.bind("<Down>", self._open_by_key)
+
+    # ---------- 开 / 关浮层 ----------
+    def _open_by_key(self, e=None):
+        self.open()
+        return "break"
+
+    def toggle(self):
+        if self._pop is not None:
+            self.close()
+        else:
+            self.open()
+
+    def open(self):
+        if self._pop is not None:
+            self._focus_filter()
+            return
+        self._rows = self._paths()
+        pop = tk.Toplevel(self)
+        pop.withdraw()                      # 先藏起来，量完尺寸再落位，避免闪一下
+        pop.overrideredirect(True)          # 去掉标题栏，看着像贴在下方的下拉栏
+        try:
+            pop.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+
+        box = ttk.Frame(pop, borderwidth=1, relief="solid")
+        box.pack(fill="both", expand=True)
+        self._filter = ttk.Entry(box)
+        self._filter.pack(fill="x", padx=6, pady=(6, 4))
+        self._filter.bind("<KeyRelease>", lambda e: self._refresh_rows())
+        self._filter.bind("<Return>", self._commit_typed)
+        self._filter.bind("<Down>", lambda e: self._move_sel(1))
+        self._filter.bind("<Up>", lambda e: self._move_sel(-1))
+        self._filter.bind("<Escape>", lambda e: self.close())
+
+        body = ttk.Frame(box)
+        body.pack(fill="both", expand=True, padx=6)
+        self._listbox = tk.Listbox(body, height=8, activestyle="dotbox",
+                                   exportselection=False, borderwidth=0,
+                                   highlightthickness=0, font=("Microsoft YaHei", 9))
+        sb = ttk.Scrollbar(body, orient="vertical", command=self._listbox.yview)
+        self._listbox.configure(yscrollcommand=sb.set)
+        self._listbox.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self._listbox.bind("<ButtonRelease-1>", self._pick_slot)
+        self._listbox.bind("<Return>", self._pick_slot)
+        self._listbox.bind("<Escape>", lambda e: self.close())
+
+        ttk.Label(box, text="输入即过滤，回车确认；Esc 或点别处关闭",
+                  foreground="gray").pack(anchor="w", padx=6, pady=(4, 6))
+
+        self._refresh_rows()
+        self._pop = pop
+
+        # 宽度对齐输入框，贴它正下方；下面放不下就翻到上面去
+        self.update_idletasks()
+        w = max(self.entry.winfo_width(), 320)
+        h = max(pop.winfo_reqheight(), 120)
+        x = self.entry.winfo_rootx()
+        y = self.entry.winfo_rooty() + self.entry.winfo_height() + 2
+        if y + h > self.winfo_screenheight() - 40:
+            y = max(0, self.entry.winfo_rooty() - h - 2)
+        pop.geometry(f"{w}x{h}+{x}+{y}")
+        pop.deiconify()
+        self._focus_filter()
+
+        # 点主窗口别处就关；主窗口自己挪动/缩放时也关（浮层不跟着跑，省得错位）
+        try:
+            root = self.winfo_toplevel()
+            self._bind_click = root.bind("<Button-1>", self._on_root_click, add="+")
+            self._bind_cfg = root.bind("<Configure>", self._on_root_configure, add="+")
+        except tk.TclError:
+            pass
+        pop.bind("<FocusOut>", self._on_focus_out)
+
+    def _on_root_configure(self, event=None):
+        # 只认主窗口自己的 Configure：子控件改变尺寸也会冒到顶层 bindtag，别误关
+        try:
+            if event is not None and event.widget is self.winfo_toplevel():
+                self.close()
+        except tk.TclError:
+            pass
+
+    def close(self):
+        if self._pop is None:
+            return
+        pop, self._pop = self._pop, None
+        try:
+            root = self.winfo_toplevel()
+            if self._bind_click:
+                root.unbind("<Button-1>", self._bind_click)
+            if self._bind_cfg:
+                root.unbind("<Configure>", self._bind_cfg)
+        except tk.TclError:
+            pass
+        self._bind_click = self._bind_cfg = None
+        self._listbox = self._filter = None
+        self._rows = []
+        try:
+            pop.destroy()
+        except tk.TclError:
+            pass
+
+    # ---------- 浮层内部 ----------
+    def _paths(self):
+        try:
+            return [str(p) for p in (self._history_get() or []) if str(p).strip()]
+        except Exception:
+            return []
+
+    def _focus_filter(self):
+        if self._filter is not None:
+            try:
+                self._filter.focus_force()
+                self._filter.selection_range(0, "end")
+            except tk.TclError:
+                pass
+
+    def _refresh_rows(self):
+        if self._listbox is None or self._filter is None:
+            return
+        kw = self._filter.get().strip().lower().replace("/", "\\")
+        rows = self._paths()
+        if kw:
+            rows = [p for p in rows if kw in p.lower().replace("/", "\\")]
+        self._rows = rows
+        lb = self._listbox
+        lb.delete(0, "end")
+        if not rows:
+            lb.insert("end", "（没有匹配的历史路径，直接在上面输入完整路径后回车）")
+            lb.itemconfig(0, foreground="gray")
+            return
+        for i, p in enumerate(rows):
+            # 失效路径照样留着（可能只是盘没插），只标灰，点一下还能改成新路径
+            ok = os.path.exists(p)
+            lb.insert("end", p if ok else p + "    （已失效）")
+            if not ok:
+                lb.itemconfig(i, foreground="gray")
+        lb.selection_set(0)
+
+    def _move_sel(self, delta):
+        lb = self._listbox
+        if lb is None or not self._rows:
+            return "break"
+        cur = lb.curselection()
+        i = (cur[0] if cur else 0) + delta
+        i = max(0, min(len(self._rows) - 1, i))
+        lb.selection_clear(0, "end")
+        lb.selection_set(i)
+        lb.see(i)
+        return "break"
+
+    def _pick_slot(self, e=None):
+        lb = self._listbox
+        if lb is not None and self._rows:
+            cur = lb.curselection()
+            if cur and cur[0] < len(self._rows):
+                self._commit(self._rows[cur[0]])
+                return "break"
+        return self._commit_typed()
+
+    def _commit_typed(self, e=None):
+        p = (self._filter.get() if self._filter is not None else "").strip()
+        if not p:
+            return "break"
+        self._commit(p.strip('"'))
+        return "break"
+
+    def _commit(self, path):
+        path = (path or "").strip().strip('"')
+        if not path:
+            return
+        self.var.set(path)
+        self.close()
+        if self._on_commit:
+            try:
+                self._on_commit(path)
+            except Exception:
+                pass
+
+    def _on_root_click(self, event=None):
+        # 点自己和自己的 ▾ 不算"点别处"，否则会在 toggle 之前先关掉再重开
+        if event is not None and event.widget in (self.entry, self.btn):
+            return
+        self.close()
+
+    def _on_focus_out(self, e=None):
+        # 焦点跑到别的程序才算真关；点到浮层内部（列表）时焦点还在浮层里
+        try:
+            w = self._pop.focus_get() if self._pop is not None else None
+        except tk.TclError:
+            w = None
+        if w is None:
+            self.close()
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -518,6 +758,19 @@ class App(tk.Tk):
         self._dlg_dirs = dict(self.cfg.get("dirs") or {})
         _enc0 = self.cfg.get("enc") if self.cfg.get("enc") in ENC_MODES else ENC_MODES[0]
         self.enc = tk.StringVar(value=_enc0)   # 编码器（两页共用）
+        # 路径历史与更新开关：都跟着 config.json 走，先读出来再建界面，控件初次显示就是对的
+        _hist0 = self.cfg.get("history") or {}
+        self._hist = [str(x) for x in (_hist0.get("paths") or []) if str(x).strip()]
+        _lim0 = str(_hist0.get("limit") or "")
+        self.hist_limit = tk.StringVar(
+            value=_lim0 if _lim0 in HISTORY_LIMIT_CHOICES else HISTORY_LIMIT_DEFAULT)
+        _upd0 = self.cfg.get("update") or {}
+        self.auto_check = tk.BooleanVar(value=bool(_upd0.get("auto_check", True)))
+        self._checking = False
+        self._updating = False
+        self._silent_check = False
+        self._auto_job = None
+        self._hist_info = None                  # 设置页里"已记录 N 条"的标签，建界面后才有
         self._nvenc_cache = {}                          # ff路径 -> (可用, 原因)
         self.make_solo = tk.BooleanVar(value=True)
         self.make_cmp = tk.BooleanVar(value=True)
@@ -573,11 +826,15 @@ class App(tk.Tk):
         self._refresh_mode()
         self._join_refresh()
         self._restore_cfg()
+        self._refresh_hist_info()
         self.after(100, self._drain_queue)
+        # 启动自动检查更新：延后一点，等界面画完再联网；关掉开关就一次也不查
+        if self.auto_check.get():
+            self._auto_job = self.after(AUTO_CHECK_DELAY_MS, self._auto_check_update)
 
     # ---------- 配置记忆 ----------
     def _save_cfg(self):
-        """把编码器选择与各级目录写进配置文件，下次启动直接沿用。"""
+        """把编码器选择、各级目录、路径历史、更新开关写进配置文件，下次启动直接沿用。"""
         self.cfg = {
             "enc": self.enc.get(),
             "paths": {
@@ -592,6 +849,13 @@ class App(tk.Tk):
                 "denoise": bool(self.bright_denoise.get()),
             },
             "dirs": self._dlg_dirs,
+            "history": {
+                "paths": list(self._hist),
+                "limit": self._hist_limit_int(),
+            },
+            "update": {
+                "auto_check": bool(self.auto_check.get()),
+            },
         }
         cfg_save(self.cfg)
 
@@ -634,6 +898,9 @@ class App(tk.Tk):
         if "denoise" in br:
             self.bright_denoise.set(bool(br["denoise"]))
         self._sync_level_btn_state(self.bright_level.get())
+        # 历史清单按当前条数上限截一刀（上限改小过，旧清单可能还超）
+        if len(self._hist) > self._hist_limit_int():
+            self._hist = self._hist[:self._hist_limit_int()]
         if restored or self.enc.get() != ENC_MODES[0]:
             self.log_msg(f"[配置] 已沿用上次设置（编码器：{self.enc.get()}"
                          + (f"；路径：{'、'.join(restored)}" if restored else "") + "）")
@@ -653,7 +920,106 @@ class App(tk.Tk):
         d = p if os.path.isdir(p) else os.path.dirname(p)
         if d:
             self._dlg_dirs[key] = d
+        self._hist_add(p, save=False)
+        self._save_cfg()
+
+    # ---------- 路径历史 ----------
+    def _hist_limit_int(self):
+        try:
+            return max(1, int(self.hist_limit.get()))
+        except (ValueError, TypeError):
+            return int(HISTORY_LIMIT_DEFAULT)
+
+    def _hist_list(self):
+        """给各 PathCombo 取用的历史清单（最近的排最前）。"""
+        return list(self._hist)
+
+    def _hist_add(self, p, save=True):
+        """把用过的路径记进历史：去重（Windows 不区分大小写 / 斜杠）、置顶、按上限截断。
+
+        只记真正用过的路径（选中的、手输回车确认的、出片用到的），打错没确认的不进清单，
+        免得攒一堆无效路径把好用的挤掉。
+        """
+        p = (p or "").strip().strip('"')
+        if not p:
+            return
+        # 只记真实存在的路径：手打错一个字母就攒进历史，会把这些好用的挤下去。
+        # 已经记过、后来失效的照样留着（可能只是盘没插），下拉里标灰，不当场删。
+        if not os.path.exists(p):
+            return
+        key = os.path.normcase(os.path.normpath(p))
+        keep = [x for x in self._hist
+                if os.path.normcase(os.path.normpath(str(x))) != key]
+        keep.insert(0, p)
+        self._hist = keep[:self._hist_limit_int()]
+        if save:
             self._save_cfg()
+            self._refresh_hist_info()
+
+    def _path_committed(self, key, p):
+        """下拉里确认了某个路径：记历史 + 记住这个框的对话框起始目录 + 存配置。"""
+        p = (p or "").strip().strip('"')
+        if not p:
+            return
+        self._hist_add(p, save=False)
+        d = p if os.path.isdir(p) else os.path.dirname(p)
+        if d:
+            self._dlg_dirs[key] = d
+        self._save_cfg()
+        self._refresh_hist_info()
+
+    def _outdir_committed(self, p):
+        """输出框下拉里确认路径：是视频文件就按"覆盖目标"处理（同「选视频…」），否则当输出目录。"""
+        p = (p or "").strip().strip('"')
+        if not p:
+            return
+        if os.path.isfile(p) and os.path.splitext(p)[1].lower() in VIDEO_EXTS:
+            self.out_file.set(p)
+            self.outdir.set(p)
+            if not self.outname.get():
+                self.outname.set(os.path.splitext(os.path.basename(p))[0])
+        else:
+            self.outdir.set(p)
+            self.out_file.set("")
+        self._path_committed("out", p)
+
+    def _refresh_hist_info(self):
+        """设置页里刷新"已记录 N 条 / 上限 M 条"这行字。"""
+        if self._hist_info is None:
+            return
+        try:
+            self._hist_info.configure(
+                text=f"已记录 {len(self._hist)} 条（上限 {self._hist_limit_int()} 条）")
+        except tk.TclError:
+            pass
+
+    def _on_hist_limit_change(self):
+        """改条数上限：立即按新上限截断，并保存。"""
+        self._hist = self._hist[:self._hist_limit_int()]
+        self._save_cfg()
+        self._refresh_hist_info()
+        self.log_msg(f"[配置] 路径历史保留条数改为 {self._hist_limit_int()} 条")
+
+    def _hist_clear(self):
+        if not self._hist:
+            messagebox.showinfo("路径历史", "还没有记录任何路径。")
+            return
+        if not messagebox.askyesno("清空路径历史",
+                                   f"将清空 {len(self._hist)} 条历史路径，界面里已填的路径不受影响。\n是否继续？"):
+            return
+        self._hist = []
+        self._save_cfg()
+        self._refresh_hist_info()
+        self.log_msg("[配置] 路径历史已清空")
+
+    def _open_cfg_folder(self):
+        """打开配置文件所在文件夹，方便手改或备份。"""
+        d = os.path.dirname(cfg_path())
+        try:
+            os.makedirs(d, exist_ok=True)
+            os.startfile(d)
+        except Exception as e:
+            messagebox.showwarning("打开失败", f"{d}\n{e}")
 
     # ---------- UI ----------
     def _build_ui(self):
@@ -664,7 +1030,8 @@ class App(tk.Tk):
         bar = ttk.Frame(root)
         bar.pack(fill="x", pady=(0, 6))
         ttk.Label(bar, text=f"v{APP_VERSION}", foreground="gray").pack(side="left")
-        self.btn_check = ttk.Button(bar, text="检查更新", command=self._on_check_update)
+        self.btn_check = ttk.Button(bar, text="检查更新",
+                                    command=lambda: self._on_check_update())
         self.btn_check.pack(side="right")
 
         self.nb = ttk.Notebook(root)
@@ -672,12 +1039,15 @@ class App(tk.Tk):
         tab_cmp = ttk.Frame(self.nb)
         tab_join = ttk.Frame(self.nb)
         tab_bright = ttk.Frame(self.nb)
+        tab_set = ttk.Frame(self.nb)
         self.nb.add(tab_cmp, text="   上下对比 / 叠片   ")
         self.nb.add(tab_join, text="   顺序拼接   ")
         self.nb.add(tab_bright, text="   视频提亮   ")
+        self.nb.add(tab_set, text="   设置   ")
         self._build_compare_tab(tab_cmp)
         self._build_join_tab(tab_join)
         self._build_bright_tab(tab_bright)
+        self._build_settings_tab(tab_set)
 
         # 日志（两页共用一份）
         logf = ttk.LabelFrame(root, text="日志")
@@ -690,12 +1060,16 @@ class App(tk.Tk):
 
         # 上轨：原片视频
         ttk.Label(frm, text="原片视频：").grid(row=0, column=0, sticky="w", **pad)
-        ttk.Entry(frm, textvariable=self.src).grid(row=0, column=1, sticky="ew", **pad)
+        self.pc_src = PathCombo(frm, self.src, self._hist_list,
+                                lambda p: self._path_committed("src", p))
+        self.pc_src.grid(row=0, column=1, sticky="ew", **pad)
         ttk.Button(frm, text="浏览…", command=self.pick_src).grid(row=0, column=2, **pad)
 
         # 下轨素材：视频文件 / 图片文件夹 二选一
         ttk.Label(frm, text="素材：").grid(row=1, column=0, sticky="w", **pad)
-        ttk.Entry(frm, textvariable=self.bot_src).grid(row=1, column=1, sticky="ew", **pad)
+        self.pc_bot = PathCombo(frm, self.bot_src, self._hist_list,
+                                lambda p: self._path_committed("bot", p))
+        self.pc_bot.grid(row=1, column=1, sticky="ew", **pad)
         bot_btns = ttk.Frame(frm)
         bot_btns.grid(row=1, column=2, **pad)
         ttk.Button(bot_btns, text="选视频…", command=self.pick_bot_video).pack(side="left", padx=2)
@@ -703,7 +1077,8 @@ class App(tk.Tk):
 
         # 输出位置：文件夹 / 覆盖视频文件 二选一
         ttk.Label(frm, text="输出保存到：").grid(row=2, column=0, sticky="w", **pad)
-        ttk.Entry(frm, textvariable=self.outdir).grid(row=2, column=1, sticky="ew", **pad)
+        self.pc_out = PathCombo(frm, self.outdir, self._hist_list, self._outdir_committed)
+        self.pc_out.grid(row=2, column=1, sticky="ew", **pad)
         out_btns = ttk.Frame(frm)
         out_btns.grid(row=2, column=2, **pad)
         ttk.Button(out_btns, text="选文件夹…", command=self.pick_outdir).pack(side="left", padx=2)
@@ -818,7 +1193,10 @@ class App(tk.Tk):
         outrow = ttk.Frame(frm)
         outrow.grid(row=5, column=1, sticky="ew", padx=(0, 8), pady=5)
         outrow.columnconfigure(0, weight=1)
-        ttk.Entry(outrow, textvariable=self.join_outdir).grid(row=0, column=0, sticky="ew")
+        self.pc_join_out = PathCombo(
+            outrow, self.join_outdir, self._hist_list,
+            lambda p: self._path_committed("join_out", p))
+        self.pc_join_out.grid(row=0, column=0, sticky="ew")
         ttk.Button(outrow, text="选文件夹…", command=self.join_pick_outdir).grid(row=0, column=1, padx=2)
         ttk.Button(outrow, text="选视频…", command=self.join_pick_outfile).grid(row=0, column=2, padx=2)
 
@@ -910,7 +1288,10 @@ class App(tk.Tk):
         outrow = ttk.Frame(frm)
         outrow.grid(row=3, column=1, sticky="ew", padx=(0, 8), pady=5)
         outrow.columnconfigure(0, weight=1)
-        ttk.Entry(outrow, textvariable=self.bright_outdir).grid(row=0, column=0, sticky="ew")
+        self.pc_bright_out = PathCombo(
+            outrow, self.bright_outdir, self._hist_list,
+            lambda p: self._path_committed("bright_out", p))
+        self.pc_bright_out.grid(row=0, column=0, sticky="ew")
         ttk.Button(outrow, text="选文件夹…", command=self.bright_pick_outdir).grid(row=0, column=1, padx=2)
 
         # 参数
@@ -956,6 +1337,49 @@ class App(tk.Tk):
 
         self.bright_btn = ttk.Button(frm, text="开 始 提 亮", command=self.bright_start)
         self.bright_btn.grid(row=6, column=0, columnspan=2, sticky="ew", padx=6, pady=10)
+
+    def _build_settings_tab(self, frm):
+        """设置页：启动自动检查更新、路径历史条数、配置文件位置。"""
+        pad = {"padx": 8, "pady": 5}
+        frm.columnconfigure(0, weight=1)
+
+        upd = ttk.LabelFrame(frm, text="更新")
+        upd.grid(row=0, column=0, sticky="ew", **pad)
+        ttk.Checkbutton(upd, text="启动时自动检查更新（只在发现新版本时提示）",
+                        variable=self.auto_check,
+                        command=self._on_auto_check_toggle).grid(
+            row=0, column=0, sticky="w", padx=8, pady=(8, 2))
+        ttk.Label(upd, text="关掉后只在点右上角「检查更新」时联网；无新版或网络不通一律只写日志，不弹窗。"
+                            "自动替换仅在打包后的 exe 生效，源码运行只能提示去 Release 手动下载。",
+                  foreground="gray", wraplength=740).grid(
+            row=1, column=0, sticky="w", padx=8, pady=(0, 6))
+        ttk.Label(upd, text=f"当前版本：v{APP_VERSION}").grid(
+            row=2, column=0, sticky="w", padx=8, pady=(0, 8))
+
+        hist = ttk.LabelFrame(frm, text="路径历史（各路径框下拉里的记录）")
+        hist.grid(row=1, column=0, sticky="ew", **pad)
+        hrow = ttk.Frame(hist)
+        hrow.pack(fill="x", padx=8, pady=8)
+        ttk.Label(hrow, text="保留条数：").pack(side="left")
+        hcb = ttk.Combobox(hrow, textvariable=self.hist_limit, width=6, state="readonly",
+                           values=list(HISTORY_LIMIT_CHOICES))
+        hcb.pack(side="left", padx=(2, 12))
+        hcb.bind("<<ComboboxSelected>>", lambda e: self._on_hist_limit_change())
+        ttk.Button(hrow, text="清空历史", command=self._hist_clear).pack(side="left", padx=2)
+        self._hist_info = ttk.Label(hrow, text="", foreground="#444")
+        self._hist_info.pack(side="left", padx=10)
+        ttk.Label(hist, text="记录来源：选目录 / 下拉里确认的路径 / 出片实际用过的输出目录；"
+                             "失效路径留着并标灰（可能只是盘没插），点一下就能改成新路径。",
+                  foreground="gray", wraplength=740).pack(anchor="w", padx=8, pady=(0, 8))
+
+        cf = ttk.LabelFrame(frm, text="配置")
+        cf.grid(row=2, column=0, sticky="ew", **pad)
+        ttk.Label(cf, text=f"配置文件：{cfg_path()}", foreground="#444",
+                  wraplength=720).pack(anchor="w", padx=8, pady=(8, 4))
+        ttk.Button(cf, text="打开所在文件夹", command=self._open_cfg_folder).pack(
+            anchor="w", padx=8, pady=(0, 8))
+        ttk.Label(frm, text="编码器、各页目录、提亮档位等仍随各自控件自动记住，不需要在这里再设一遍。",
+                  foreground="gray", wraplength=740).grid(row=3, column=0, sticky="w", padx=12, pady=(0, 8))
 
     def _locate_ffmpeg(self):
         ff = find_ffmpeg()
@@ -1126,15 +1550,48 @@ class App(tk.Tk):
         self._queue.put(msg)
 
     # ---------- 检查更新 / 自动更新 ----------
-    def _on_check_update(self):
-        """主线程入口：起后台线程查最新 Release，避免网络阻塞界面。"""
-        if getattr(self, "_checking", False) or getattr(self, "_updating", False):
+    def _on_check_update(self, silent=False):
+        """主线程入口：起后台线程查最新 Release，避免网络阻塞界面。
+
+        silent=True 是启动自动检查用的：无新版、报错都只写日志，别弹窗打扰；
+        真发现新版本仍然照常弹窗问要不要更新。
+        """
+        if self._checking or self._updating:
             return
         self._checking = True
-        self.btn_check.configure(state="disabled", text="检查中…")
-        threading.Thread(target=self._check_update_thread, daemon=True).start()
+        self._silent_check = bool(silent)
+        if silent:
+            self.log_msg(f"[更新] 启动自动检查更新（当前 v{APP_VERSION}）…")
+        else:
+            self.btn_check.configure(state="disabled", text="检查中…")
+        threading.Thread(target=self._check_update_thread, args=(bool(silent),),
+                         daemon=True).start()
 
-    def _check_update_thread(self):
+    def _auto_check_update(self):
+        """启动后延迟触发的那次检查：开关在这期间被关掉就跳过。"""
+        self._auto_job = None
+        if not self.auto_check.get():
+            return
+        self._on_check_update(silent=True)
+
+    def _on_auto_check_toggle(self):
+        """设置页勾选框变化：存配置；刚打开的话马上补查一次。"""
+        on = bool(self.auto_check.get())
+        self._save_cfg()
+        if self._auto_job:
+            try:
+                self.after_cancel(self._auto_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._auto_job = None
+        if on:
+            self.log_msg("[更新] 已开启启动自动检查更新")
+            if not self._checking and not self._updating:
+                self._auto_job = self.after(800, self._auto_check_update)
+        else:
+            self.log_msg("[更新] 已关闭启动自动检查更新（可随时点「检查更新」手动查）")
+
+    def _check_update_thread(self, silent=False):
         """子线程查最新 Release；网络 / 解析异常一律降级，不抛错不卡界面。
 
         代理 opener 被限流(403)时由 `_fetch_release_info` 自动回退直连；
@@ -1151,38 +1608,51 @@ class App(tk.Tk):
             latest_url = data.get("html_url") or RELEASES_URL
             if not latest:
                 self._ui_call(lambda: self._after_check("info",
-                    "未读取到版本信息，可到 Release 页面查看：\n" + RELEASES_URL))
+                    "未读取到版本信息，可到 Release 页面查看：\n" + RELEASES_URL, silent))
             elif parse_version(latest) <= parse_version(APP_VERSION):
-                self._ui_call(lambda: self._after_check("info", f"当前 v{APP_VERSION} 已是最新版本。"))
+                self._ui_call(lambda: self._after_check(
+                    "info", f"当前 v{APP_VERSION} 已是最新版本。", silent))
             elif not asset_url:
                 self._ui_call(lambda: self._after_check("info",
-                    f"有新版本 {latest}，但未找到可下载的 exe 资产。\n手动下载：\n" + latest_url))
+                    f"有新版本 {latest}，但未找到可下载的 exe 资产。\n手动下载：\n" + latest_url, silent))
             else:
                 self._ui_call(lambda: self._prompt_update(latest, asset_url, asset_size))
         except urllib.error.HTTPError as e:
             if e.code == 403:
                 self._ui_call(lambda: self._after_check("warning",
-                    "GitHub 接口限流（匿名访问次数用完），请稍等几分钟再试，或手动打开：\n" + RELEASES_URL))
+                    "GitHub 接口限流（匿名访问次数用完），请稍等几分钟再试，或手动打开：\n" + RELEASES_URL, silent))
             else:
                 self._ui_call(lambda: self._after_check("warning",
-                    f"检查更新失败（HTTP {e.code}），可手动打开：\n" + RELEASES_URL))
+                    f"检查更新失败（HTTP {e.code}），可手动打开：\n" + RELEASES_URL, silent))
         except Exception:
             self._ui_call(lambda: self._after_check("warning",
-                "检查更新失败：网络不通或暂时无法访问 GitHub。\n可手动打开：\n" + RELEASES_URL))
+                "检查更新失败：网络不通或暂时无法访问 GitHub。\n可手动打开：\n" + RELEASES_URL, silent))
 
-    def _after_check(self, kind, msg):
-        """主线程收尾：恢复按钮，再按结果弹提示。"""
+    def _after_check(self, kind, msg, silent=False):
+        """主线程收尾：恢复按钮，再按结果弹提示。
+
+        silent（启动自动检查）时一律只写日志：每次开程序都弹"已是最新"是很烦的事。
+        """
         self._checking = False
-        self.btn_check.configure(state="normal", text="检查更新")
+        if self.btn_check.winfo_exists():
+            self.btn_check.configure(state="normal", text="检查更新")
+        if silent:
+            self.log_msg("[更新] " + msg.replace("\n", " "))
+            return
         if kind == "info":
             messagebox.showinfo("检查更新", msg)
         else:
             messagebox.showwarning("检查更新", msg)
 
     def _prompt_update(self, latest, asset_url, asset_size):
-        """主线程：有新版，询问是否下载并自动更新。"""
+        """主线程：有新版，询问是否下载并自动更新。
+
+        启动自动检查发现新版时也走这里——该打断的只有"真有新版"这一种情况。
+        """
         self._checking = False
-        self.btn_check.configure(state="normal", text="检查更新")
+        if self.btn_check.winfo_exists():
+            self.btn_check.configure(state="normal", text="检查更新")
+        self.log_msg(f"[更新] 发现新版本 {latest}（当前 v{APP_VERSION}）")
         msg = (f"有新版本 {latest}\n当前版本 v{APP_VERSION}\n\n"
                "是否下载并自动更新？更新完成后程序会退出并重启到新版本。")
         if messagebox.askyesno("发现新版本", msg):
@@ -1370,6 +1840,7 @@ class App(tk.Tk):
         else:
             os.makedirs(outdir, exist_ok=True)
             base_dir = outdir
+            self._hist_add(outdir)      # 真出片用过的目录才进历史
         if not self.ffmpeg.get() or not os.path.exists(self.ffmpeg.get()):
             messagebox.showerror("缺少 ffmpeg", "请先指定 ffmpeg.exe 路径")
             return
@@ -1850,6 +2321,7 @@ class App(tk.Tk):
                 messagebox.showerror("输出目录无效", str(e))
                 return
             out_path = os.path.join(outdir, name + "_拼接.mp4")
+            self._hist_add(outdir)      # 真出片用过的目录才进历史
         else:
             messagebox.showerror("缺少输出位置", "请选择输出文件夹，或选择要覆盖的视频文件")
             return
@@ -2190,7 +2662,7 @@ class App(tk.Tk):
         except OSError as e:
             messagebox.showerror("输出目录无效", str(e))
             return
-
+        self._hist_add(outdir)          # 真出片用过的目录才进历史
         denoise = self.bright_denoise.get()
         self.log_msg("=" * 40)
         self.log_msg(f"[提亮] {len(self.bright_clips)} 段，档位「{level}」，"
