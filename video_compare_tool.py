@@ -35,6 +35,14 @@ REPO_OWNER = "ZhoCooper"
 REPO_NAME = "video-compare-tool"
 RELEASE_API = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest"
 RELEASES_URL = f"https://github.com/{REPO_OWNER}/{REPO_NAME}/releases"
+# Release 下载兜底源：原始 GitHub 优先，后面是国内加速镜像前缀（前缀后拼原始下载地址）。
+# 公共镜像寿命短、可用性会变，下载时按顺序依次尝试，任一源下成且大小校验通过即停；
+# 这里只代理 release 文件下载，不代理 api.github.com，版本清单仍走上面的 API。
+RELEASE_DOWNLOAD_MIRRORS = (
+    "",  # 原始 GitHub
+    "https://ghproxy.net/",
+    "https://gh-proxy.com/",
+)
 VIDEO_EXTS = (".mp4", ".mkv", ".avi", ".mov", ".flv", ".wmv", ".ts")
 IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tiff")
 
@@ -125,6 +133,14 @@ def _system_proxies():
 # 统一 opener：检查更新 / 下载更新都走它，保证系统代理被带上。
 _UPDATE_OPENER = urllib.request.build_opener(
     urllib.request.ProxyHandler(_system_proxies()))
+
+
+def _download_candidates(asset_url):
+    """原始下载地址 + 各镜像前缀拼成候选源列表，按优先级依次尝试。"""
+    if not asset_url:
+        return []
+    return [prefix + asset_url if prefix else asset_url
+            for prefix in RELEASE_DOWNLOAD_MIRRORS]
 
 
 def fps_rate(fps):
@@ -1145,39 +1161,46 @@ class App(tk.Tk):
     def _download_update_thread(self, latest, asset_url, asset_size, staging):
         """子线程流式下载新 exe；先写 .tmp，校验大小通过再改名 .exe，半成品不动旧程序。
 
-        GitHub 经代理偶发 TLS 中断 / 断流，下载最多重试 3 次；每次失败清掉半成品，
-        三次都失败才走失败提示，当前程序保持不动。
+        下载源按 原始 GitHub → 国内镜像 依次兜底；每个源内部重试 2 次，偶发 TLS 中断 /
+        断流就换下一个源；全部源都失败才走失败提示，当前程序保持不动。
         """
         final = staging[:-4] + ".exe"
+        candidates = _download_candidates(asset_url)
+        ok = False
         last_err = None
-        for attempt in range(1, 4):
-            try:
-                req = urllib.request.Request(
-                    asset_url, headers={"User-Agent": f"{REPO_NAME}/{APP_VERSION}"})
-                with _UPDATE_OPENER.open(req, timeout=30) as resp, open(staging, "wb") as f:
-                    total = int(resp.headers.get("Content-Length") or asset_size or 0)
-                    done = 0
-                    while True:
-                        chunk = resp.read(256 * 1024)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                        done += len(chunk)
-                        pct = f"{done * 100 // total}%" if total else "..."
-                        self._ui_call(lambda p=pct: self.btn_check.configure(text=f"下载中 {p}"))
-                if asset_size and os.path.getsize(staging) != asset_size:
-                    raise RuntimeError("下载文件大小与发布资产不符")
+        for src in candidates:
+            for attempt in range(1, 3):
+                try:
+                    req = urllib.request.Request(
+                        src, headers={"User-Agent": f"{REPO_NAME}/{APP_VERSION}"})
+                    with _UPDATE_OPENER.open(req, timeout=30) as resp, open(staging, "wb") as f:
+                        total = int(resp.headers.get("Content-Length") or asset_size or 0)
+                        done = 0
+                        while True:
+                            chunk = resp.read(256 * 1024)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            done += len(chunk)
+                            pct = f"{done * 100 // total}%" if total else "..."
+                            self._ui_call(lambda p=pct: self.btn_check.configure(text=f"下载中 {p}"))
+                    if asset_size and os.path.getsize(staging) != asset_size:
+                        raise RuntimeError("下载文件大小与发布资产不符")
+                    ok = True
+                    break
+                except Exception as e:
+                    last_err = e
+                    if os.path.exists(staging):
+                        try:
+                            os.remove(staging)
+                        except OSError:
+                            pass
+                    if attempt < 2:
+                        time.sleep(3)
+            if ok:
                 break
-            except Exception as e:
-                last_err = e
-                if os.path.exists(staging):
-                    try:
-                        os.remove(staging)
-                    except OSError:
-                        pass
-                if attempt < 3:
-                    time.sleep(4)
-        else:
+            time.sleep(2)
+        if not ok:
             self._ui_call(lambda: self._on_update_fail(str(last_err)))
             return
         if os.path.exists(final):
