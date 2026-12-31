@@ -25,7 +25,7 @@
 | AGENTS.md 规范 | 硬规则、四步验证、代码规矩、坑位汇总、复盘口径 | 已落地 |
 | 预览抽帧对照 | `bright_preview` / `_bright_preview_run`，hstack 并排原片 / 提亮 | 已落地，对照图生成 |
 | 预览档位快切 | `_bright_preview_level`、`_sync_level_btn_state`，三档按钮 `●` 高亮 | 已落地，三档冒烟通过 |
-| 检查更新 | `APP_VERSION`、`parse_version`、`_on_check_update/_check_update_thread`，工具条按钮 | 已落地，API 链路实测通过 |
+| 检查更新 / 自动更新 | `APP_VERSION`、`parse_version`、下载线程 + `_apply_update` 批处理替换 | 已落地，链路与兜底验过，端到端待下一版复验 |
 
 **验证记录**：本仓库无 `tests\` 自动化目录，回归靠 §2 冒烟。本轮跑过 `py_compile` 编译检查；Tk 实例化（构造即销毁、不起 mainloop）枚举三页签、三档按钮与默认档位；lavfi 压暗测试片走预览链路三档各出一张对照图，滤镜部件串与参数表一致；提亮三档以同一压暗片 `signalstats` YAVG 为锚（轻度 123 / 标准 178 / 强力 214，输入 ≈ 11.85）。未做整包真机转码回归（按规范 exe 仅在分发时打包）。
 
@@ -163,10 +163,11 @@ Release 遇到一个不显然的限制：**中文资产名会被静默改成 `de
 新增了「检查更新」，并按当前 main 重新打包；版本沿用 v1.0.0，不升版。
 
 - **版本单一真源**：`APP_VERSION = "1.0.0"` 放顶部常量区，源码、打包文件名、更新比对都引用这一处，不另写第二份。
-- **检查更新**：工具条左侧显示版本号、右侧「检查更新」按钮；`_on_check_update` 起后台线程，`_check_update_thread` 用标准库 urllib 请求 GitHub Release latest API（带 User-Agent、6 秒超时），`parse_version` 把版本拆成整数三元组比大小；结果经 `_ui_call` 回主线程，`_after_check` 恢复按钮再弹提示。有新版给版本号和下载地址，网络不通 / JSON 缺失静默降级到警告，不抛错、不卡界面；程序只做比对和跳转，不自动下载安装。
-- **验证**：`py_compile` 通过；探针实例化三页签齐全、按钮与版本号正确；`parse_version` 五个用例（相等 / 更小 / v 前缀 / 1.10>1.9 / 1.2>1.1）全过；真实 API 返回 v1.0.0，本地相等判为已是最新；exe Start-Process 启动 6 秒存活不闪退。
+- **检查更新 + 自动更新**：工具条左侧版本号、右侧「检查更新」按钮。`_on_check_update` 起后台线程，`_check_update_thread` 用 urllib 请求 GitHub Release latest API（带 User-Agent、15s 超时），解析 tag 与 exe 资产的 `browser_download_url` / `size`，`parse_version` 三元组比大小；结果经 `_ui_call` 回主线程。有新版询问是否下载：`_start_download_update` 起线程流式下载到 TEMP `.tmp`，进度回主线程按钮；大小校验通过再改名 `.exe`；确认后 `_apply_update` 写 GBK 批处理，等本进程退出 → `copy /Y` 覆盖 `sys.executable` → `start` 新版本 → 批处理自删。
+- **兜底与边界**：下载中断 / 校验不过就删临时文件，绝不动当前程序；源码运行（无 `_MEIPASS`）拒绝自动替换，避免误覆盖 Python 解释器。网络 / JSON 异常静默降级到警告，不抛错不卡界面。
+- **验证**：`py_compile` 通过；探针实例化三页签齐全、六个自更新方法都在、按钮与版本号正确；`parse_version` 五个用例（相等 / 更小 / v 前缀 / 1.10>1.9 / 1.2>1.1）全过；真实 API 返回 v1.0.0，本地相等判为已是最新；模拟 bat 用 GBK 写回读，中文路径「资产库」无乱码；exe Start-Process 启动 6 秒存活不闪退。端到端替换链路要等真有新版时真机验证。
 - **打包**：spec 相对路径收 ffmpeg/ffprobe 6.1.1（含 NVENC），PyInstaller `--clean` 单文件窗口程序，产物约 70.9 MB；根目录中文副本与英文资产 `video-compare-tool-v1.0.0.exe` 均已生成。exe 与 ff 二进制在 gitignore 范围，不进仓库。
-- **遗留**：Release 网页端上传、用新英文资产替换旧 v1.0.0 资产还没做。
+- **遗留**：Release 网页端上传、用新英文资产替换旧 v1.0.0 资产还没做；自动更新的端到端替换需在出现下一版时真机复验。
 
 ---
 
@@ -191,3 +192,4 @@ Release 遇到一个不显然的限制：**中文资产名会被静默改成 `de
 - **公开前隐私排查分两层**：当前文件清一遍还不够，历史 blob 和提交元数据里的旧路径、个人邮箱必须靠重写历史抹除；改当前文件去不掉历史残留，先备份分支再强推。
 - **重写历史后要扫远端全部 refs**：只重写 `main` 不够，`git ls-remote origin` 把 branches、tags、PR 引用都列出来逐个扫；旧 tag 仍会挂着带隐私的旧 commit，公开后照样从 Release 页漏出去。
 - **更新检查放子线程并静默降级**：网络请求不卡界面，结果回主线程弹框；版本号只存一处常量，远端取不到、格式不对一律按「无新版 / 失败」处理，不抛错打断使用。
+- **占用中的 exe 不能直接覆盖**：自动替换要走临时批处理，等本进程退出后再 copy 覆盖、重启新版本；下载先写 `.tmp`、校验大小通过才改名，半成品绝不动旧程序。

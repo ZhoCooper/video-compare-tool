@@ -1036,37 +1036,42 @@ class App(tk.Tk):
     def log_msg(self, msg):
         self._queue.put(msg)
 
-    # ---------- 检查更新 ----------
+    # ---------- 检查更新 / 自动更新 ----------
     def _on_check_update(self):
         """主线程入口：起后台线程查最新 Release，避免网络阻塞界面。"""
-        if getattr(self, "_checking", False):
+        if getattr(self, "_checking", False) or getattr(self, "_updating", False):
             return
         self._checking = True
         self.btn_check.configure(state="disabled", text="检查中…")
         threading.Thread(target=self._check_update_thread, daemon=True).start()
 
     def _check_update_thread(self):
-        """子线程请求 GitHub API；网络 / 解析异常一律静默降级，不抛错不卡界面。"""
+        """子线程查最新 Release；网络 / 解析异常一律降级，不抛错不卡界面。"""
         try:
             req = urllib.request.Request(
-                RELEASE_API,
-                headers={"User-Agent": f"{REPO_NAME}/{APP_VERSION}"},
-            )
-            with urllib.request.urlopen(req, timeout=6) as resp:
+                RELEASE_API, headers={"User-Agent": f"{REPO_NAME}/{APP_VERSION}"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             latest = (data.get("tag_name") or "").strip()
+            assets = data.get("assets") or []
+            exe_asset = next(
+                (a for a in assets if str(a.get("name", "")).lower().endswith(".exe")), None)
+            asset_url = (exe_asset or {}).get("browser_download_url") or ""
+            asset_size = int((exe_asset or {}).get("size") or 0)
             latest_url = data.get("html_url") or RELEASES_URL
             if not latest:
-                note = "未读取到版本信息，可到 Release 页面查看：\n" + RELEASES_URL
-                self._ui_call(lambda: self._after_check("info", note))
-            elif parse_version(latest) > parse_version(APP_VERSION):
-                msg = f"当前版本 v{APP_VERSION}\n最新版本 {latest}\n\n下载地址：\n{latest_url}"
-                self._ui_call(lambda: self._after_check("info", msg))
-            else:
+                self._ui_call(lambda: self._after_check("info",
+                    "未读取到版本信息，可到 Release 页面查看：\n" + RELEASES_URL))
+            elif parse_version(latest) <= parse_version(APP_VERSION):
                 self._ui_call(lambda: self._after_check("info", f"当前 v{APP_VERSION} 已是最新版本。"))
+            elif not asset_url:
+                self._ui_call(lambda: self._after_check("info",
+                    f"有新版本 {latest}，但未找到可下载的 exe 资产。\n手动下载：\n" + latest_url))
+            else:
+                self._ui_call(lambda: self._prompt_update(latest, asset_url, asset_size))
         except Exception:
-            note = "检查更新失败：网络不通或暂时无法访问 GitHub。\n可手动打开：\n" + RELEASES_URL
-            self._ui_call(lambda: self._after_check("warning", note))
+            self._ui_call(lambda: self._after_check("warning",
+                "检查更新失败：网络不通或暂时无法访问 GitHub。\n可手动打开：\n" + RELEASES_URL))
 
     def _after_check(self, kind, msg):
         """主线程收尾：恢复按钮，再按结果弹提示。"""
@@ -1076,6 +1081,104 @@ class App(tk.Tk):
             messagebox.showinfo("检查更新", msg)
         else:
             messagebox.showwarning("检查更新", msg)
+
+    def _prompt_update(self, latest, asset_url, asset_size):
+        """主线程：有新版，询问是否下载并自动更新。"""
+        self._checking = False
+        self.btn_check.configure(state="normal", text="检查更新")
+        msg = (f"有新版本 {latest}\n当前版本 v{APP_VERSION}\n\n"
+               "是否下载并自动更新？更新完成后程序会退出并重启到新版本。")
+        if messagebox.askyesno("发现新版本", msg):
+            self._start_download_update(latest, asset_url, asset_size)
+        else:
+            messagebox.showinfo("暂不更新", f"最新版本 {latest}\n手动下载：\n" + RELEASES_URL)
+
+    def _start_download_update(self, latest, asset_url, asset_size):
+        self._updating = True
+        self.btn_check.configure(state="disabled", text="下载中 0%")
+        staging = os.path.join(
+            tempfile.gettempdir(), f"video-tool-update-{latest.strip('vV')}.tmp")
+        threading.Thread(
+            target=self._download_update_thread,
+            args=(latest, asset_url, asset_size, staging), daemon=True).start()
+
+    def _download_update_thread(self, latest, asset_url, asset_size, staging):
+        """子线程流式下载新 exe；先写 .tmp，校验大小通过再改名 .exe，半成品不动旧程序。"""
+        final = staging[:-4] + ".exe"
+        try:
+            req = urllib.request.Request(asset_url, headers={"User-Agent": f"{REPO_NAME}/{APP_VERSION}"})
+            with urllib.request.urlopen(req, timeout=30) as resp, open(staging, "wb") as f:
+                total = int(resp.headers.get("Content-Length") or asset_size or 0)
+                done = 0
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    done += len(chunk)
+                    pct = f"{done * 100 // total}%" if total else "..."
+                    self._ui_call(lambda p=pct: self.btn_check.configure(text=f"下载中 {p}"))
+            if asset_size and os.path.getsize(staging) != asset_size:
+                raise RuntimeError("下载文件大小与发布资产不符")
+            if os.path.exists(final):
+                os.remove(final)
+            os.rename(staging, final)
+            self._ui_call(lambda: self._confirm_apply_update(latest, final))
+        except Exception as e:
+            if os.path.exists(staging):
+                try:
+                    os.remove(staging)
+                except OSError:
+                    pass
+            self._ui_call(lambda: self._on_update_fail(str(e)))
+
+    def _confirm_apply_update(self, latest, final):
+        """主线程：下载完成，确认是否现在重启替换；取消则保留暂存件。"""
+        if messagebox.askyesno("下载完成",
+                f"新版本 {latest} 已下载。\n是否现在重启并替换为新版本？"):
+            self._apply_update(final)
+        else:
+            self._updating = False
+            self.btn_check.configure(state="normal", text="检查更新")
+            messagebox.showinfo("稍后更新", f"新版本已暂存：\n{final}\n可手动到 Release 下载：\n" + RELEASES_URL)
+
+    def _apply_update(self, final):
+        """主线程：写临时批处理，等本进程退出后覆盖旧 exe 并启动新版本。"""
+        if not getattr(sys, "_MEIPASS", ""):
+            # 源码运行时 sys.executable 是 Python 解释器，不能拿来当更新目标。
+            self._updating = False
+            self.btn_check.configure(state="normal", text="检查更新")
+            messagebox.showwarning("无法自动更新",
+                "自动更新仅在打包后的 exe 中可用；当前为源码运行，请手动下载 Release：\n" + RELEASES_URL)
+            return
+        exe = sys.executable
+        pid = os.getpid()
+        bat = os.path.join(tempfile.gettempdir(), "video-tool-update.bat")
+        lines = [
+            "@echo off",
+            f":wait",
+            f'tasklist /FI "PID={pid}" | find /I "{pid}" >nul 2>&1',
+            "if not errorlevel 1 ( timeout /t 1 /nobreak >nul & goto wait )",
+            f'copy /Y "{final}" "{exe}"',
+            f'start "" "{exe}"',
+            'del "%~f0"',
+        ]
+        try:
+            with open(bat, "w", encoding="gbk") as f:
+                f.write("\r\n".join(lines))
+            flags = _NO_WIN | getattr(subprocess, "DETACHED_PROCESS", 0)
+            subprocess.Popen(["cmd", "/c", bat], creationflags=flags)
+            self.destroy()
+        except Exception as e:
+            self._updating = False
+            self.btn_check.configure(state="normal", text="检查更新")
+            messagebox.showerror("更新失败", f"启动替换程序失败：{e}\n可手动下载：\n" + RELEASES_URL)
+
+    def _on_update_fail(self, msg):
+        self._updating = False
+        self.btn_check.configure(state="normal", text="检查更新")
+        messagebox.showwarning("更新失败",
+            f"下载更新失败：{msg}\n未改动当前程序，可手动下载：\n" + RELEASES_URL)
 
     def _ui_call(self, fn):
         """把回调丢回主线程执行：子线程里碰 Tk 会报 main thread is not in main loop。"""
