@@ -810,6 +810,15 @@ class NotesDialog(tk.Toplevel):
         ttk.Label(head, text=headline, font=("Microsoft YaHei", 10, "bold"),
                   wraplength=width - 110, justify="left").pack(side="left", anchor="w")
 
+        # 按钮行先占住底部，正文再吃掉剩下的空间。
+        # 反过来（先 pack 正文再 pack 按钮）正文的 expand 会把按钮挤成 1px 高，
+        # 弹窗底部就看不见"关闭 / 立即更新"了。
+        foot = ttk.Frame(wrap)
+        foot.pack(side="bottom", fill="x", pady=(10, 0))
+        for text, value in buttons:
+            ttk.Button(foot, text=text, command=lambda v=value: self._done(v)).pack(
+                side="right", padx=(6, 0))
+
         body = ttk.Frame(wrap)
         body.pack(fill="both", expand=True)
         self.text = tk.Text(body, wrap="word", borderwidth=1, relief="solid",
@@ -821,12 +830,6 @@ class NotesDialog(tk.Toplevel):
         sb.pack(side="right", fill="y")
         self.text.insert("1.0", notes or "（没有更新说明）")
         self.text.configure(state="disabled")
-
-        foot = ttk.Frame(wrap)
-        foot.pack(fill="x", pady=(10, 0))
-        for text, value in buttons:
-            ttk.Button(foot, text=text, command=lambda v=value: self._done(v)).pack(
-                side="right", padx=(6, 0))
 
         self.protocol("WM_DELETE_WINDOW", lambda: self._done(None))
         self.bind("<Escape>", lambda e: self._done(None))
